@@ -77,6 +77,7 @@ PUBLIC_SCRIPT_PATHS = [
     "scripts/test-rx3-usb-only.py",
     "scripts/test-flx6-browser.js",
     "scripts/test-flx4-browser.js",
+    "scripts/test-flx4-initial-sync.js",
     "scripts/test-flx4-preset.py",
     "scripts/generate-rx3-browser-presets.py",
     "scripts/test-pioneer-roland-browser.js",

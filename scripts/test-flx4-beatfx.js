@@ -148,9 +148,11 @@ assert.equal(ignoredValues.filter(([g, k]) => g === '[RX3BeatFx]' && k === 'amou
 
 const stock = setup(false);
 assert.deepEqual(stock.takeovers.filter(([g, k]) => g === unit && k === 'mix'),
-    [[unit, 'mix', true]], 'stock Mixxx retains pickup');
+    [[unit, 'mix', false]], 'stock Mixxx accepts the initial hardware value');
 stock.m.beatFxLevelDepthRotate(4, 0x02, 64);
 assert.equal(stock.engine.getValue(unit, 'mix'), 64 / 127);
+assert.deepEqual(stock.takeovers.filter(([g, k]) => g === unit && k === 'mix'),
+    [[unit, 'mix', false], [unit, 'mix', true]], 'stock pickup resumes after initial sync');
 stock.m.shiftButtonDown[1] = true;
 stock.m.beatFxLevelDepthRotate(4, 0x02, 32);
 assert.equal(stock.engine.getValue(slot(2), 'meta'), 32 / 127, 'stock retains SHIFT metaknob');

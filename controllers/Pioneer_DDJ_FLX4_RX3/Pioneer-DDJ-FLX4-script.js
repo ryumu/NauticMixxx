@@ -235,6 +235,9 @@ PioneerDDJFLX4.toggleLight = function(midiIn, active) {
 
 PioneerDDJFLX4.init = function() {
     PioneerDDJFLX4.cfxMSB = [undefined, undefined];
+    PioneerDDJFLX4.highResMSB = {"[Channel1]": {}, "[Channel2]": {}};
+    PioneerDDJFLX4.initialTempoPending = {"[Channel1]": true, "[Channel2]": true};
+    PioneerDDJFLX4.initialMixPending = true;
     PioneerDDJFLX4.smartFxConnection = null;
     PioneerDDJFLX4.smartFxStopped = false;
     PioneerDDJFLX4.smartFxRetryTicks = 0;
@@ -261,8 +264,10 @@ PioneerDDJFLX4.init = function() {
     PioneerDDJFLX4.toggleLight(PioneerDDJFLX4.lights.deck1.vuMeter, false);
     PioneerDDJFLX4.toggleLight(PioneerDDJFLX4.lights.deck2.vuMeter, false);
 
-    engine.softTakeover("[Channel1]", "rate", true);
-    engine.softTakeover("[Channel2]", "rate", true);
+    // Accept the first hardware snapshot, then restore pickup for later changes
+    // made on screen or by sync. Reset this on every controller connection.
+    engine.softTakeover("[Channel1]", "rate", false);
+    engine.softTakeover("[Channel2]", "rate", false);
     engine.softTakeover("[EffectRack1_EffectUnit1_Effect1]", "meta", true);
     engine.softTakeover("[EffectRack1_EffectUnit1_Effect2]", "meta", true);
     engine.softTakeover("[EffectRack1_EffectUnit1_Effect3]", "meta", true);
@@ -270,7 +275,7 @@ PioneerDDJFLX4.init = function() {
         // The physical knob is authoritative: no pickup of a saved/screen value.
         engine.softTakeover("[RX3BeatFx]", "amount", false);
     } else {
-        engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", true);
+        engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", false);
     }
 
     const samplerCount = 16;
@@ -446,6 +451,10 @@ PioneerDDJFLX4.beatFxLevelDepthRotate = function(_channel, _control, value) {
     } else {
         engine.softTakeoverIgnoreNextValue(PioneerDDJFLX4.focusedFxGroup(), "meta");
         engine.setParameter("[EffectRack1_EffectUnit1]", "mix", value / 0x7F);
+        if (PioneerDDJFLX4.initialMixPending) {
+            PioneerDDJFLX4.initialMixPending = false;
+            engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", true);
+        }
     }
 };
 
@@ -782,6 +791,7 @@ PioneerDDJFLX4.tempoSliderMSB = function(channel, control, value, status, group)
 };
 
 PioneerDDJFLX4.tempoSliderLSB = function(channel, control, value, status, group) {
+    if (PioneerDDJFLX4.highResMSB[group].tempoSlider === undefined) return;
     const fullValue = (PioneerDDJFLX4.highResMSB[group].tempoSlider << 7) + value;
 
     engine.setValue(
@@ -789,6 +799,10 @@ PioneerDDJFLX4.tempoSliderLSB = function(channel, control, value, status, group)
         "rate",
         1 - (fullValue / 0x2000)
     );
+    if (PioneerDDJFLX4.initialTempoPending[group]) {
+        PioneerDDJFLX4.initialTempoPending[group] = false;
+        engine.softTakeover(group, "rate", true);
+    }
 };
 
 //
