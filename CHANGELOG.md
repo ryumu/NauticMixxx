@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add FILTER SWEEP to Beat FX and Bank. Its low-pass cutoff sweeps up and down over one X-PAD interval.
+
 - Add TRANS to Beat FX and Bank. X-PAD sets the interval between rhythmic cuts, and LEVEL/DEPTH controls how fully the sound is cut.
 
 - Add DELAY and PING PONG to Beat FX and Bank with exact X-PAD repeat intervals. DELAY has one stereo repeat by default, and PING PONG alternates repeats between left and right.
