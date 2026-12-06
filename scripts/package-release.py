@@ -144,8 +144,8 @@ def validate_inputs(app: Path) -> None:
     if skin_version != VERSION:
         raise ValueError(f"La skin declara {skin_version}; se esperaba {VERSION}")
     patches = sorted((ROOT / "patches").glob("00[0-9][0-9]-*.patch"))
-    if len(patches) != 67:
-        raise ValueError("La release requiere exactamente los sesenta y siete parches 0001–0067")
+    if len(patches) != 68:
+        raise ValueError("La release requiere exactamente los sesenta y ocho parches 0001–0068")
     if not (SOURCE_ROOT / "src/widget/rx3displaystate.h").is_file():
         raise ValueError("Faltan los fuentes correspondientes parcheados de Mixxx")
     if not app.is_dir() or not (app / "Contents/Info.plist").is_file():

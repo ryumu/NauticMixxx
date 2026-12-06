@@ -1,0 +1,488 @@
+diff --git a/src/engine/effects/engineeffect.cpp b/src/engine/effects/engineeffect.cpp
+--- a/src/engine/effects/engineeffect.cpp
++++ b/src/engine/effects/engineeffect.cpp
+@@ -1,6 +1,7 @@
+ #include "engine/effects/engineeffect.h"
+ 
+ #include "effects/backends/effectsbackendmanager.h"
++#include "effects/rx3beatfxtiming.h"
+ #include "engine/effects/engineeffectparameter.h"
+ #include "engine/engine.h"
+ #include "util/defs.h"
+@@ -132,7 +133,8 @@
+         const unsigned int numSamples,
+         const mixxx::audio::SampleRate sampleRate,
+         const EffectEnableState chainEnableState,
+-        const GroupFeatureState& groupFeatures) {
++        const GroupFeatureState& groupFeatures,
++        bool resumeRingOut) {
+     // Compute the effective enable state from the combination of the effect's state
+     // for the channel and the state passed from the EngineEffectChain.
+ 
+@@ -176,6 +178,12 @@
+         }
+     }
+ 
++    // The processor is already running on silence. Reopening its send must
++    // not reset its delay or reverb state.
++    if (resumeRingOut && effectiveEffectEnableState == EffectEnableState::Enabling) {
++        effectiveEffectEnableState = EffectEnableState::Enabled;
++    }
++
+     bool processingOccured = false;
+ 
+     if (effectiveEffectEnableState != EffectEnableState::Disabled) {
+@@ -225,3 +233,52 @@
+ 
+     return processingOccured;
+ }
++
++bool EngineEffect::isEnabledForChannel(const ChannelHandle& inputHandle,
++        const ChannelHandle& outputHandle) {
++    const auto state = m_effectEnableStateForChannelMatrix[inputHandle][outputHandle];
++    return state == EffectEnableState::Enabled || state == EffectEnableState::Enabling;
++}
++
++double EngineEffect::ringOutSeconds(const GroupFeatureState& groupFeatures) const {
++    if (m_pManifest->id() == QStringLiteral("org.mixxx.effects.reverb")) {
++        return 6.0;
++    }
++    if (m_pManifest->id() != QStringLiteral("org.mixxx.effects.echo")) {
++        return 0.0;
++    }
++    const bool beatTime = groupFeatures.beat_length.has_value();
++    const double period = rx3::echoPeriod(m_parametersById.value(QStringLiteral("delay_time"))->value(),
++            beatTime,
++            m_parametersById.value(QStringLiteral("quantize"))->toBool(),
++            m_parametersById.value(QStringLiteral("triplet"))->toBool(),
++            m_parametersById.value(QStringLiteral("rx3_exact_time"))->toBool());
++    const double delay = std::min(6.0, period *
++            (beatTime ? groupFeatures.beat_length->seconds : 1.0));
++    const double feedback = std::clamp(
++            m_parametersById.value(QStringLiteral("feedback_amount"))->value(), 0.001, 0.999);
++    // Allow a full delay interval for the first repeat and let subsequent
++    // repeats fall below -60 dB, with a ceiling for feedback near unity.
++    const double intervals = 1.0 + std::ceil(std::log(0.001) / std::log(feedback));
++    return std::clamp(delay * intervals + 0.15, 0.25, 30.0);
++}
++
++void EngineEffect::processRingOut(const ChannelHandle& inputHandle,
++        const ChannelHandle& outputHandle,
++        const CSAMPLE* pSilence,
++        CSAMPLE* pWet,
++        const mixxx::EngineParameters& engineParameters,
++        const GroupFeatureState& groupFeatures,
++        bool finish) {
++    m_pProcessor->process(inputHandle,
++            outputHandle,
++            pSilence,
++            pWet,
++            engineParameters,
++            finish ? EffectEnableState::Disabling : EffectEnableState::Enabled,
++            groupFeatures);
++    auto& state = m_effectEnableStateForChannelMatrix[inputHandle][outputHandle];
++    if (state == EffectEnableState::Disabling) {
++        state = EffectEnableState::Disabled;
++    }
++}
+diff --git a/src/engine/effects/engineeffect.h b/src/engine/effects/engineeffect.h
+--- a/src/engine/effects/engineeffect.h
++++ b/src/engine/effects/engineeffect.h
+@@ -44,7 +44,19 @@
+             const unsigned int numSamples,
+             const mixxx::audio::SampleRate sampleRate,
+             const EffectEnableState chainEnableState,
+-            const GroupFeatureState& groupFeatures);
++            const GroupFeatureState& groupFeatures,
++            bool resumeRingOut = false);
++
++    bool isEnabledForChannel(const ChannelHandle& inputHandle,
++            const ChannelHandle& outputHandle);
++    double ringOutSeconds(const GroupFeatureState& groupFeatures) const;
++    void processRingOut(const ChannelHandle& inputHandle,
++            const ChannelHandle& outputHandle,
++            const CSAMPLE* pSilence,
++            CSAMPLE* pWet,
++            const mixxx::EngineParameters& engineParameters,
++            const GroupFeatureState& groupFeatures,
++            bool finish);
+ 
+     const EffectManifestPointer getManifest() const {
+         return m_pManifest;
+diff --git a/src/engine/effects/engineeffectchain.cpp b/src/engine/effects/engineeffectchain.cpp
+--- a/src/engine/effects/engineeffectchain.cpp
++++ b/src/engine/effects/engineeffectchain.cpp
+@@ -1,8 +1,13 @@
+ #include "engine/effects/engineeffectchain.h"
+ 
++#include "engine/engine.h"
+ #include "engine/effects/engineeffect.h"
+ #include "util/defs.h"
+ #include "util/sample.h"
++
++namespace {
++constexpr double kRingOutFadeSeconds = 0.15;
++} // namespace
+ 
+ EngineEffectChain::EngineEffectChain(const QString& group,
+         const QSet<ChannelHandleAndGroup>& registeredInputChannels,
+@@ -17,6 +22,9 @@
+         m_rx3BpmDisplay=std::make_unique<ControlObject>(ConfigKey("[RX3BeatFx]","bpm"),true,false,false,0);
+         m_rx3BpmMode=std::make_unique<ControlObject>(ConfigKey("[RX3BeatFx]","bpm_mode"),true,false,true,0);
+         m_rx3ManualBpm=std::make_unique<ControlObject>(ConfigKey("[RX3BeatFx]","bpm_manual"),true,false,true,120);
++        m_rx3RingOut = std::make_unique<ControlObject>(
++                ConfigKey("[RX3BeatFx]", "ring_out"), true, false, false, 0);
++        m_rx3RingOutStates = std::make_unique<RingOutMatrix>();
+     }
+     // Try to prevent memory allocation.
+     m_effects.reserve(256);
+@@ -56,6 +64,7 @@
+         m_effects.append(nullptr);
+     }
+     m_effects.replace(iIndex, pEffect);
++    if (iIndex == 0 && m_rx3RingOutStates) m_rx3RingOutStates->clear();
+     return true;
+ }
+ 
+@@ -77,6 +86,7 @@
+     }
+ 
+     m_effects.replace(iIndex, nullptr);
++    if (iIndex == 0 && m_rx3RingOutStates) m_rx3RingOutStates->clear();
+     return true;
+ }
+ 
+@@ -202,6 +212,8 @@
+ 
+     ChannelStatus& channelStatus = m_chainStatusForChannelMatrix[inputHandle][outputHandle];
+     EffectEnableState effectiveChainEnableState = channelStatus.enableState;
++    const bool inputRouted = channelStatus.enableState == EffectEnableState::Enabled ||
++            channelStatus.enableState == EffectEnableState::Enabling;
+ 
+     if (channelStatus.enableState == EffectEnableState::Disabling) {
+         // Disabled via disableForInputChannel().
+@@ -241,6 +253,30 @@
+                 numSamples/2.0/sampleRate*bpm/60.0,1.0);
+         effectFeatures.beat_fraction_buffer_end=channelStatus.manualBeatPhase;
+     }
++    // RX3 uses the first effect in unit 1. Track each input/output route
++    // independently, since a deck, the cue bus and MASTER have separate DSP state.
++    auto* pBeatFx = m_rx3RingOutStates ? m_effects.value(0, nullptr) : nullptr;
++    auto* pRingOut = pBeatFx ? &(*m_rx3RingOutStates)[inputHandle][outputHandle] : nullptr;
++    const bool allowRingOut = pRingOut && m_rx3RingOut->get() > 0 && inputRouted && !fadeout;
++    bool resumeRingOut = false;
++    GroupFeatureState ringOutFeatures;
++    if (pRingOut) {
++        const bool active = allowRingOut && m_enableState &&
++                pBeatFx->isEnabledForChannel(inputHandle, outputHandle);
++        // Keep the last audible echo beat length if the tempo changes while
++        // the effect is off, for example when MASTER changes decks.
++        if (active) pRingOut->beatLength = effectFeatures.beat_length;
++        ringOutFeatures.beat_length = pRingOut->beatLength;
++        if (allowRingOut && pRingOut->wasActive && !active) {
++            pRingOut->samplesRemaining = static_cast<int>(
++                    pBeatFx->ringOutSeconds(ringOutFeatures) * sampleRate * mixxx::kEngineChannelCount);
++        } else if (active && pRingOut->samplesRemaining > 0) {
++            resumeRingOut = true;
++            pRingOut->samplesRemaining = 0;
++        }
++        pRingOut->wasActive = active;
++    }
++    const bool ringingOut = pRingOut && pRingOut->samplesRemaining > 0;
+     if (effectiveChainEnableState != EffectEnableState::Disabled) {
+         // Ramping code inside the effects need to access the original samples
+         // after writing to the output buffer. This requires not to use the same buffer
+@@ -252,7 +288,7 @@
+         bool firstAddDryToWetEffectProcessed = false;
+ 
+         for (EngineEffect* pEffect : std::as_const(m_effects)) {
+-            if (pEffect != nullptr) {
++            if (pEffect != nullptr && !(ringingOut && pEffect == pBeatFx)) {
+                 // Select an unused intermediate buffer for the next output
+                 if (pIntermediateInput == m_buffer1.data()) {
+                     pIntermediateOutput = m_buffer2.data();
+@@ -267,7 +303,8 @@
+                             numSamples,
+                             sampleRate,
+                             effectiveChainEnableState,
+-                            effectFeatures)) {
++                            effectFeatures,
++                            resumeRingOut && pEffect == pBeatFx)) {
+                     if (pEffect->getManifest()->addDryToWet()) {
+                         // Skip adding the dry signal to the effect's wet output
+                         // when it is the first addDryToWet type effect in
+@@ -332,6 +369,38 @@
+         }
+     }
+ 
++    if (ringingOut) {
++        // Feed silence to the effect, then add only its decaying wet signal.
++        // The dry path stays live while the touch/control/LED state is OFF.
++        const int samplesLeft = pRingOut->samplesRemaining;
++        const int nextSamplesLeft = allowRingOut
++                ? std::max(0, samplesLeft - static_cast<int>(numSamples))
++                : 0;
++        const int fadeSamples = std::max(1, static_cast<int>(
++                kRingOutFadeSeconds * sampleRate * mixxx::kEngineChannelCount));
++        const auto tailGain = [fadeSamples](int remaining) {
++            return std::min(1.0f, static_cast<float>(remaining) / fadeSamples);
++        };
++        SampleUtil::clear(m_buffer1.data(), numSamples);
++        pBeatFx->processRingOut(inputHandle,
++                outputHandle,
++                m_buffer1.data(),
++                m_buffer2.data(),
++                mixxx::EngineParameters(sampleRate, numSamples / mixxx::kEngineChannelCount),
++                ringOutFeatures,
++                nextSamplesLeft == 0);
++        if (!processingOccured && pOut != pIn) {
++            SampleUtil::copy(pOut, pIn, numSamples);
++        }
++        SampleUtil::addWithRampingGain(pOut,
++                m_buffer2.data(),
++                lastCallbackMixKnob * tailGain(samplesLeft),
++                currentMixKnob * tailGain(nextSamplesLeft),
++                numSamples);
++        pRingOut->samplesRemaining = nextSamplesLeft;
++        processingOccured = true;
++    }
++
+     channelStatus.oldMixKnob = currentMixKnob;
+ 
+     return processingOccured;
+diff --git a/src/engine/effects/engineeffectchain.h b/src/engine/effects/engineeffectchain.h
+--- a/src/engine/effects/engineeffectchain.h
++++ b/src/engine/effects/engineeffectchain.h
+@@ -8,6 +8,7 @@
+ #include "audio/types.h"
+ #include "engine/channelhandle.h"
+ #include "engine/effects/engineeffectsdelay.h"
++#include "engine/effects/groupfeaturestate.h"
+ #include "engine/effects/message.h"
+ #include "util/class.h"
+ #include "util/samplebuffer.h"
+@@ -58,6 +59,13 @@
+         EffectEnableState enableState;
+     };
+ 
++    struct RingOutStatus {
++        std::optional<GroupFeatureBeatLength> beatLength;
++        int samplesRemaining = 0;
++        bool wasActive = false;
++    };
++    using RingOutMatrix = ChannelHandleMap<ChannelHandleMap<RingOutStatus>>;
++
+     QString debugString() const {
+         return QString("EngineEffectChain(%1)").arg(m_group);
+     }
+@@ -71,6 +79,8 @@
+     std::unique_ptr<ControlObject> m_rx3BpmDisplay;
+     std::unique_ptr<ControlObject> m_rx3BpmMode;
+     std::unique_ptr<ControlObject> m_rx3ManualBpm;
++    std::unique_ptr<ControlObject> m_rx3RingOut;
++    std::unique_ptr<RingOutMatrix> m_rx3RingOutStates;
+     QString m_group;
+     bool m_enableState;
+     EffectChainMixMode::Type m_mixMode;
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -82,6 +82,26 @@
+         return panel.findChild<QPushButton*>(QString("RX3BankSlot%1").arg(index + 1));
+     }
+     double enabled() { return ControlObject::get(ConfigKey(WRx3BeatFx::unitGroup(), "enabled")); }
++    // Run the audio-thread effects path with the same controls the skin uses.
++    std::vector<CSAMPLE> renderBeatFx(int frames,
++            const std::function<CSAMPLE(int)>& inputAtFrame) {
++        constexpr int blockFrames = 256;
++        const auto masterOutput = factory->getOrCreateHandle("[MasterOutput]");
++        auto* engine = effects->getEngineEffectsManager();
++        mixxx::SampleBuffer buffer(blockFrames * 2);
++        std::vector<CSAMPLE> audio;
++        audio.reserve((frames + blockFrames) * 2);
++        for (int offset = 0; offset < frames; offset += blockFrames) {
++            for (int frame = 0; frame < blockFrames; ++frame) {
++                buffer[2 * frame] = buffer[2 * frame + 1] = inputAtFrame(offset + frame);
++            }
++            engine->onCallbackStart();
++            engine->processPostFaderInPlace(masterOutput, masterOutput, buffer.data(), blockFrames * 2,
++                    mixxx::audio::SampleRate(48000), {});
++            audio.insert(audio.end(), buffer.data(), buffer.data() + buffer.size());
++        }
++        return audio;
++    }
+     void choose(WRx3BeatFx& panel, int index, const QString& effectId) {
+         panel.window()->show(); panel.resize(1240, 60); panel.show();
+         QTest::mouseClick(bank(panel, index), Qt::LeftButton);
+@@ -1213,6 +1233,143 @@
+     }
+ }
+ 
++TEST_F(Rx3BeatFxTest, EchoBankOffAndXPadReleaseKeepOnlyTheExistingRepeats) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    const auto echo = effects->getBackendManager()->getManifestFromUniqueId("org.mixxx.effects.echo");
++    ASSERT_TRUE(echo);
++    panel.registerBank(0, echo);
++    panel.setAmount(0.5);
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    parent.show();
++    panel.resize(1240, 70);
++    for (const bool usePad : {false, true}) {
++        SCOPED_TRACE(usePad ? "X-PAD" : "Bank");
++        ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++        if (usePad) {
++            QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier,
++                    QPoint(pad->width() * 7 / 16, pad->height() / 2)); // 1/2 beat
++        } else {
++            QTest::mouseClick(bank(panel, 0), Qt::LeftButton);
++            ASSERT_TRUE(panel.positionPad(0.4375));
++        }
++        ASSERT_EQ(1, enabled());
++        ASSERT_DOUBLE_EQ(0.5, rx3FxParameter(slot, "delay_time")->getValue());
++        renderBeatFx(1024, [](int) { return 0.0f; });
++        renderBeatFx(256, [](int frame) { return frame == 0 ? 0.25f : 0.0f; });
++
++        if (usePad) {
++            QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier,
++                    QPoint(pad->width() * 7 / 16, pad->height() / 2));
++        } else {
++            panel.setActive(false);
++        }
++        EXPECT_EQ(0, enabled());
++        if (!usePad) {
++            EXPECT_EQ(0, ControlObject::get(ConfigKey(slot->getGroup(), "enabled")));
++        }
++        EXPECT_EQ(echo->uniqueId(), panel.bankId(0));
++        ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 100);
++        constexpr int delay = 12000;
++        constexpr int firstRepeat = delay - 256;
++        const auto audio = renderBeatFx(4 * 48000, [](int frame) {
++            return frame == 64 ? 0.1f : 0.0f;
++        });
++        EXPECT_NEAR(audio[2 * 64], 0.1, 0.0001);
++        EXPECT_NEAR(audio[2 * firstRepeat], 0.125, 0.0001);
++        EXPECT_NEAR(audio[2 * (firstRepeat + delay)], 0.125 * 0.55, 0.0001);
++        EXPECT_NEAR(audio[2 * (64 + delay)], 0, 0.0001);
++        EXPECT_FLOAT_EQ(0, audio.back());
++    }
++}
++
++TEST_F(Rx3BeatFxTest, ReverbBankOffAndXPadReleaseMatchItsNaturalDecay) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    const auto reverb = effects->getBackendManager()->getManifestFromUniqueId("org.mixxx.effects.reverb");
++    ASSERT_TRUE(reverb);
++    panel.registerBank(0, reverb);
++    panel.setAmount(0.5);
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    const auto exciteReverb = [this] {
++        renderBeatFx(10240, [](int frame) {
++            return static_cast<CSAMPLE>(0.2 * std::sin(frame * 0.071));
++        });
++    };
++    // The reference stays enabled and receives silence. The switched-off
++    // renders below must produce the same wet decay on top of a live dry signal.
++    panel.recallBank(0);
++    ASSERT_TRUE(panel.positionPad(0.6));
++    exciteReverb();
++    const auto expected = renderBeatFx(96000, [](int) { return 0.0f; });
++    const auto energy = [](auto begin, auto end) {
++        double sum = 0;
++        for (; begin != end; ++begin) sum += *begin * *begin;
++        return sum;
++    };
++    const double early = energy(expected.begin(), expected.begin() + 48000);
++    const double late = energy(expected.end() - 48000, expected.end());
++    ASSERT_GT(early, 0.01);
++    EXPECT_LT(late, early * 0.01);
++    for (const bool usePad : {false, true}) {
++        SCOPED_TRACE(usePad ? "X-PAD" : "Bank");
++        rx3LoadBeatFx(slot, reverb);
++        if (usePad) {
++            ControlObject::set(ConfigKey("[RX3BeatFx]", "xpad_position"), 0.6);
++            ControlObject::set(ConfigKey("[RX3BeatFx]", "xpad_hold"), 1);
++        } else {
++            panel.recallBank(0);
++            ASSERT_TRUE(panel.positionPad(0.6));
++        }
++        ASSERT_EQ(1, enabled());
++        exciteReverb();
++        if (usePad) {
++            ControlObject::set(ConfigKey("[RX3BeatFx]", "xpad_hold"), 0);
++        } else {
++            panel.setActive(false);
++        }
++        ASSERT_EQ(0, enabled());
++        EXPECT_EQ(reverb->uniqueId(), panel.bankId(0));
++        const auto dry = [](int frame) { return frame % 2 ? -0.07f : 0.07f; };
++        const auto actual = renderBeatFx(7 * 48000, dry);
++        double maxError = 0;
++        for (size_t i = 0; i < expected.size(); ++i) {
++            maxError = std::max(maxError,
++                    std::abs(double(actual[i] - dry(static_cast<int>(i / 2)) - expected[i])));
++        }
++        EXPECT_LT(maxError, 0.00001);
++        EXPECT_FLOAT_EQ(dry(static_cast<int>((actual.size() - 1) / 2)), actual.back());
++    }
++}
++
++TEST_F(Rx3BeatFxTest, ReverbXPadCanReopenTheSendDuringBankRingOut) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    const auto reverb = effects->getBackendManager()->getManifestFromUniqueId("org.mixxx.effects.reverb");
++    ASSERT_TRUE(reverb);
++    panel.registerBank(0, reverb);
++    panel.setAmount(0.5);
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    panel.recallBank(0);
++    renderBeatFx(8192, [](int frame) {
++        return static_cast<CSAMPLE>(0.2 * std::sin(frame * 0.071));
++    });
++    panel.setActive(false);
++    const auto silence = [](int) { return 0.0f; };
++    const auto tail = renderBeatFx(256, silence);
++    EXPECT_GT(SampleUtil::sumSquared(tail.data(), tail.size()), 0.001);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "xpad_hold"), 1);
++    ASSERT_EQ(1, enabled());
++    const auto resumed = renderBeatFx(256, silence);
++    EXPECT_GT(SampleUtil::sumSquared(resumed.data(), resumed.size()), 0.001);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "xpad_hold"), 0);
++    EXPECT_EQ(0, enabled());
++}
++
+ TEST_F(Rx3BeatFxTest, FlangerDspAndReadoutUseExactPadCycleWithLegacyTimingAvailable) {
+     QWidget parent;
+     auto* readout = new WLabel(&parent);
+diff --git a/src/widget/wrx3beatfx.h b/src/widget/wrx3beatfx.h
+--- a/src/widget/wrx3beatfx.h
++++ b/src/widget/wrx3beatfx.h
+@@ -299,6 +299,7 @@
+         if (m_slot) {
+             connect(m_slot.data(), &EffectSlot::effectChanged, this, [this] { bindParameter(); });
+             connect(m_slot.data(), &EffectSlot::parametersChanged, this, [this] { bindParameter(); });
++            ControlObject::set(kRingOutKey, 1);
+         }
+         auto* enabled = new ControlProxy(unitGroup(), "enabled", this, ControlFlag::NoAssertIfMissing);
+         enabled->connectValueChanged(this, [this] { refresh(); });
+@@ -352,6 +353,7 @@
+     ~WRx3BeatFx() override {
+         m_pad->setSliderDown(false);
+         releasePad();
++        if (m_slot) ControlObject::set(kRingOutKey, 0);
+     }
+     static QString unitGroup() { return QStringLiteral("[EffectRack1_EffectUnit1]"); }
+     static EffectParameterPointer parameterForId(const EffectSlotPointer& slot, const QString& id) {
+@@ -474,6 +476,8 @@
+         QWidget::hideEvent(event);
+     }
+   private:
++    inline static const ConfigKey kRingOutKey{"[RX3BeatFx]", "ring_out"};
++
+     void ensureControl(const QString& key, double initial, std::function<void(double)> callback) {
+         const ConfigKey configKey("[RX3BeatFx]", key);
+         if (!ControlObject::exists(configKey)) m_controls.push_back(std::make_unique<ControlObject>(configKey, true, false, false, initial));
