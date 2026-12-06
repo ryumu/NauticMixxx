@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use black backgrounds and high-contrast text in the Beat FX selector and Bank menus.
+
 - Tune Beat FX ECHO to the FLXXX3 feedback of -3 dB per repeat and 1.5× repeat output, using the existing RX3 ring-out.
 
 - Tune Beat FX PHASER to the FLXXX3 sweep range of 1.0 and feedback of 0%.
