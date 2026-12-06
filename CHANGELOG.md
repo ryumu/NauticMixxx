@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tune Beat FX ECHO to the FLXXX3 feedback of -3 dB per repeat and 1.5× repeat output, using the existing RX3 ring-out.
+
 - Tune Beat FX PHASER to the FLXXX3 sweep range of 1.0 and feedback of 0%.
 
 - Tune Beat FX FLANGER to the FLXXX3 sweep width of 6.39 ms and feedback of 25%.

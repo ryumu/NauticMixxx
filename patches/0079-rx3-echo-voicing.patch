@@ -1,0 +1,176 @@
+diff --git a/src/effects/backends/builtin/echoeffect.cpp b/src/effects/backends/builtin/echoeffect.cpp
+--- a/src/effects/backends/builtin/echoeffect.cpp
++++ b/src/effects/backends/builtin/echoeffect.cpp
+@@ -129,7 +129,15 @@
+ }
+ 
+ EffectManifestPointer EchoEffect::getManifest() {
+-    return makeEchoManifest(db2ratio(-3.0), 0.0);
++    auto manifest = makeEchoManifest(db2ratio(-3.0), 0.0);
++    auto wetGain = manifest->addParameter();
++    wetGain->setId(QStringLiteral("wet_gain"));
++    wetGain->setName(QObject::tr("Repeat Gain"));
++    wetGain->setShortName(QObject::tr("Gain"));
++    wetGain->setDescription(QObject::tr("Output gain for the repeats."));
++    wetGain->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
++    wetGain->setRange(1.0, 1.0, 1.5);
++    return manifest;
+ }
+ 
+ QString DelayEffect::getId() {
+@@ -163,7 +171,7 @@
+ }
+ 
+ EffectManifestPointer LowCutEchoEffect::getManifest() {
+-    auto manifest = EchoEffect::getManifest();
++    auto manifest = makeEchoManifest(db2ratio(-3.0), 0.0);
+     manifest->setId(getId());
+     manifest->setName(QObject::tr("Low Cut Echo"));
+     manifest->setShortName(QObject::tr("Low Cut Echo"));
+@@ -187,7 +195,7 @@
+ }
+ 
+ EffectManifestPointer SpiralEffect::getManifest() {
+-    auto manifest = EchoEffect::getManifest();
++    auto manifest = makeEchoManifest(db2ratio(-3.0), 0.0);
+     manifest->setId(getId());
+     manifest->setName(QObject::tr("Spiral"));
+     manifest->setShortName(QObject::tr("Spiral"));
+@@ -218,6 +226,7 @@
+     m_pQuantizeParameter = parameters.value("quantize");
+     m_pTripletParameter = parameters.value("triplet");
+     m_pExactTimeParameter = parameters.value("rx3_exact_time");
++    m_pWetGainParameter = parameters.value(QStringLiteral("wet_gain"));
+     m_pLowCutFrequency = parameters.value("low_cut_frequency");
+     m_pPitch = parameters.value("pitch");
+ }
+@@ -422,6 +431,13 @@
+         }
+     }
+ 
++    // Scale the repeats after feedback so the output gain also applies to the
++    // ring-out without increasing the level inside the delay buffer.
++    if (m_pWetGainParameter) {
++        SampleUtil::applyGain(pOutput, static_cast<CSAMPLE_GAIN>(m_pWetGainParameter->value()),
++                engineParameters.samplesPerBuffer());
++    }
++
+     // The ramping of the send parameter handles ramping when enabling, so
+     // this effect must handle ramping to dry when disabling itself (instead
+     // of being handled by EngineEffect::process).
+diff --git a/src/effects/backends/builtin/echoeffect.h b/src/effects/backends/builtin/echoeffect.h
+--- a/src/effects/backends/builtin/echoeffect.h
++++ b/src/effects/backends/builtin/echoeffect.h
+@@ -93,6 +93,7 @@
+     EngineEffectParameterPointer m_pQuantizeParameter;
+     EngineEffectParameterPointer m_pTripletParameter;
+     EngineEffectParameterPointer m_pExactTimeParameter;
++    EngineEffectParameterPointer m_pWetGainParameter;
+     EngineEffectParameterPointer m_pLowCutFrequency;
+     EngineEffectParameterPointer m_pPitch;
+     const StereoRouting m_stereoRouting = StereoRouting::OutputPan;
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -1055,7 +1055,7 @@
+         const int delay=int(setting.first*60/setting.second*sampleRate);
+         const int impulse=1024;
+         const auto audio=renderFx<EchoEffect,EchoGroupState>(slot,sampleRate,delay+impulse+512,features,[](int frame){return frame==impulse?0.5:0;});
+-        EXPECT_NEAR(audio[2*(impulse+delay)],0.5,0.002) << setting.first << " beats @ " << setting.second;
++        EXPECT_NEAR(audio[2*(impulse+delay)],0.75,0.002) << setting.first << " beats @ " << setting.second;
+         double before=0;for(int i=0;i<2*(impulse+delay);++i) before+=std::abs(audio[i]);
+         EXPECT_LT(before,0.001);
+     }
+@@ -1189,7 +1189,7 @@
+         audio.insert(audio.end(),buffer.data(),buffer.data()+512);
+     }
+     // Manual 60 BPM makes 1/2 beat 500 ms; the supplied deck tempo would give 250 ms.
+-    EXPECT_NEAR(audio[2*(1024+24000)],0.5,0.002);
++    EXPECT_NEAR(audio[2*(1024+24000)],0.75,0.002);
+     EXPECT_NEAR(audio[2*(1024+12000)],0,0.002);
+ }
+ 
+@@ -1211,7 +1211,7 @@
+         engine->processPostFaderInPlace(handle,handle,buffer.data(),512,mixxx::audio::SampleRate(48000),{});
+         audio.insert(audio.end(),buffer.data(),buffer.data()+512);
+     }
+-    EXPECT_NEAR(audio[2*(1024+12000)],0.5,0.002);
++    EXPECT_NEAR(audio[2*(1024+12000)],0.75,0.002);
+ }
+ 
+ 
+@@ -1324,10 +1324,11 @@
+                 mixxx::audio::SampleRate(48000), {});
+         audio.insert(audio.end(), buffer.data(), buffer.data() + 512);
+     }
++    const double feedback = std::pow(10.0, -3.0 / 20);
+     EXPECT_NEAR(audio[2 * impulse], 0.25, 0.0001);
+     for (int repeat = 1; repeat <= 4; ++repeat) {
+         EXPECT_NEAR(audio[2 * (impulse + repeat * delay)],
+-                0.125 * std::pow(0.55, repeat - 1), 0.0001);
++                0.1875 * std::pow(feedback, repeat - 1), 0.0001);
+     }
+ }
+ 
+@@ -1402,12 +1403,14 @@
+         ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 100);
+         constexpr int delay = 12000;
+         constexpr int firstRepeat = delay - 256;
+-        const auto audio = renderBeatFx(4 * 48000, [](int frame) {
++        const auto audio = renderBeatFx(6 * 48000, [](int frame) {
+             return frame == 64 ? 0.1f : 0.0f;
+         });
+         EXPECT_NEAR(audio[2 * 64], 0.1, 0.0001);
+-        EXPECT_NEAR(audio[2 * firstRepeat], 0.125, 0.0001);
+-        EXPECT_NEAR(audio[2 * (firstRepeat + delay)], 0.125 * 0.55, 0.0001);
++        for (const int repeat : {1, 2, 17}) {
++            const double expected = 0.1875 * std::pow(10.0, -3.0 * (repeat - 1) / 20);
++            EXPECT_NEAR(audio[2 * (firstRepeat + (repeat - 1) * delay)], expected, 0.0001);
++        }
+         EXPECT_NEAR(audio[2 * (64 + delay)], 0, 0.0001);
+         EXPECT_FLOAT_EQ(0, audio.back());
+     }
+@@ -2229,10 +2232,15 @@
+     panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
+             "org.mixxx.effects.reverb"), false);
+     panel.recallBank(0);
+-    EXPECT_DOUBLE_EQ(0.55, rx3FxParameter(slot, "feedback_amount")->getValue());
++    EXPECT_DOUBLE_EQ(genericFeedback, rx3FxParameter(slot, "feedback_amount")->getValue());
++    const auto wetGain = rx3FxParameter(slot, "wet_gain");
++    ASSERT_TRUE(wetGain);
++    EXPECT_DOUBLE_EQ(1.5, wetGain->getValue());
++    EXPECT_TRUE(slot->getHiddenParameters().value(EffectParameterType::Knob).contains(wetGain));
+     // A plain effect load still uses the original manifest defaults.
+     load("org.mixxx.effects.echo");
+     EXPECT_DOUBLE_EQ(genericFeedback, rx3FxParameter(slot, "feedback_amount")->getValue());
++    EXPECT_DOUBLE_EQ(1.0, rx3FxParameter(slot, "wet_gain")->getValue());
+ }
+ 
+ 
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -79,8 +79,21 @@
+     if (effectId == QStringLiteral("org.mixxx.effects.echo") ||
+             effectId == QStringLiteral("org.mixxx.effects.lowcutecho") ||
+             effectId == QStringLiteral("org.mixxx.effects.spiral")) {
+-        rx3SetFxParameter(slot, "feedback_amount",
+-                effectId == QStringLiteral("org.mixxx.effects.spiral") ? 0.6 : 0.55);
++        if (effectId == QStringLiteral("org.mixxx.effects.echo")) {
++            // Match FLXXX3 feedback and wet output while using the RX3 ring-out.
++            if (auto feedback = rx3FxParameter(slot, "feedback_amount")) {
++                rx3SetFxParameter(slot, "feedback_amount", feedback->manifest()->getDefault());
++            }
++            if (auto wetGain = rx3FxParameter(slot, "wet_gain")) {
++                if (slot->getLoadedParameters().value(EffectParameterType::Knob).contains(wetGain)) {
++                    slot->hideParameter(wetGain);
++                }
++                wetGain->setValue(wetGain->manifest()->getMaximum());
++            }
++        } else {
++            rx3SetFxParameter(slot, "feedback_amount",
++                    effectId == QStringLiteral("org.mixxx.effects.spiral") ? 0.6 : 0.55);
++        }
+         rx3SetFxParameter(slot, "pingpong_amount", 0);
+     } else if (manifest->id().endsWith(".reverb")) {
+         rx3SetFxParameter(slot, "decay", 0.6);
