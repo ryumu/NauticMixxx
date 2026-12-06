@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add SPIRAL and HELIX to Beat FX, including Bank registration and X-PAD beat lengths. SPIRAL raises the pitch in the feedback path and rings out on release. HELIX blends a captured beat loop with the live signal via Hold.
+
 - Add SLIP ROLL to the Beat FX selector and Bank. X-PAD selects the capture length, and LEVEL/DEPTH sets how much loop audio is layered over the live signal.
 
 - Add LOW CUT ECHO and ROLL to Beat FX, including Bank registration and exact X-PAD beat lengths. LOW CUT ECHO filters the repeats and feedback and rings out after release. ROLL captures and repeats the selected interval while the effect is held.

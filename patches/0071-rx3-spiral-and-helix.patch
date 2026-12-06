@@ -1,0 +1,498 @@
+diff --git a/src/effects/backends/builtin/builtinbackend.cpp b/src/effects/backends/builtin/builtinbackend.cpp
+--- a/src/effects/backends/builtin/builtinbackend.cpp
++++ b/src/effects/backends/builtin/builtinbackend.cpp
+@@ -53,6 +53,7 @@
+     registerEffect<FlangerEffect>();
+     registerEffect<EchoEffect>();
+     registerEffect<LowCutEchoEffect>();
++    registerEffect<SpiralEffect>();
+     registerEffect<AutoPanEffect>();
+ #ifndef __MACAPPSTORE__
+     registerEffect<ReverbEffect>();
+@@ -67,6 +68,7 @@
+     registerEffect<GlitchEffect>();
+     registerEffect<RollEffect>();
+     registerEffect<SlipRollEffect>();
++    registerEffect<HelixEffect>();
+     registerEffect<CompressorEffect>();
+ }
+ 
+diff --git a/src/effects/backends/builtin/echoeffect.cpp b/src/effects/backends/builtin/echoeffect.cpp
+--- a/src/effects/backends/builtin/echoeffect.cpp
++++ b/src/effects/backends/builtin/echoeffect.cpp
+@@ -18,6 +18,25 @@
+ 
+ void decrementRing(int* pIndex, int decrement, int length) {
+     *pIndex = (*pIndex + length - decrement) % length;
++}
++
++std::array<CSAMPLE, 2> fractionalFeedbackTap(
++        const EchoGroupState& state, int ringSamples, double delayFrames) {
++    const auto frames = static_cast<int>(delayFrames);
++    const int distance = 2 * frames;
++    if (distance > state.valid_samples) return {};
++    int newer = state.write_position;
++    decrementRing(&newer, distance, ringSamples);
++    if (distance + 2 > state.valid_samples) {
++        // The fractional part extends into history before activation.
++        const auto gain = static_cast<CSAMPLE_GAIN>(1.0 - (delayFrames - frames));
++        return {state.delay_buf[newer] * gain, state.delay_buf[newer + 1] * gain};
++    }
++    int older = newer;
++    decrementRing(&older, 2, ringSamples);
++    const auto fraction = static_cast<CSAMPLE_GAIN>(delayFrames - frames);
++    return {std::lerp(state.delay_buf[newer], state.delay_buf[older], fraction),
++            std::lerp(state.delay_buf[newer + 1], state.delay_buf[older + 1], fraction)};
+ }
+ 
+ } // anonymous namespace
+@@ -135,6 +154,33 @@
+     return manifest;
+ }
+ 
++QString SpiralEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.spiral");
++}
++
++EffectManifestPointer SpiralEffect::getManifest() {
++    auto manifest = EchoEffect::getManifest();
++    manifest->setId(getId());
++    manifest->setName(QObject::tr("Spiral"));
++    manifest->setShortName(QObject::tr("Spiral"));
++    manifest->setAuthor("The Mixxx Team, NauticMixxx");
++    manifest->setDescription(QObject::tr("An echo whose feedback rises in pitch on successive repeats."));
++    for (const auto& parameter : manifest->parameters()) {
++        if (parameter->id() == QStringLiteral("feedback_amount")) {
++            parameter->setRange(0, 0.6, 0.9);
++        }
++    }
++    auto pitch = manifest->addParameter();
++    pitch->setId("pitch");
++    pitch->setName(QObject::tr("Pitch"));
++    pitch->setShortName(QObject::tr("Pitch"));
++    pitch->setDescription(QObject::tr("Pitch rise per repeat in semitones."));
++    pitch->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
++    pitch->setUnitsHint(EffectManifestParameter::UnitsHint::Semitone12tet);
++    pitch->setRange(0, 3, 12);
++    return manifest;
++}
++
+ void EchoEffect::loadEngineEffectParameters(
+         const QMap<QString, EngineEffectParameterPointer>& parameters) {
+     m_pDelayParameter = parameters.value("delay_time");
+@@ -145,6 +191,7 @@
+     m_pTripletParameter = parameters.value("triplet");
+     m_pExactTimeParameter = parameters.value("rx3_exact_time");
+     m_pLowCutFrequency = parameters.value("low_cut_frequency");
++    m_pPitch = parameters.value("pitch");
+ }
+ 
+ void EchoEffect::processChannel(
+@@ -202,6 +249,20 @@
+     const int prev_history_samples = pGroupState->prev_delay_samples
+             ? pGroupState->prev_delay_samples : ringSamples;
+ 
++    const auto ringFrames = ringSamples / 2;
++    // Keep the grain within already written frames, including for the
++    // shortest beat lengths. The audible tap keeps its exact beat delay.
++    const double pitchWindow = std::clamp(
++            std::min(0.05 * sampleRate, 0.5 * delay_frames), 1.0, std::max(1.0, ringFrames - 2.0));
++    const double pitchCentre = ringFrames > 3
++            ? std::clamp(double(delay_frames),
++                      1.0 + pitchWindow / 2.0,
++                      ringFrames - 1.0 - pitchWindow / 2.0)
++            : 0.0;
++    const double pitchStep = m_pPitch && pitchCentre > 0
++            ? (std::exp2(m_pPitch->value() / 12.0) - 1.0) / pitchWindow
++            : 0.0;
++
+     RampingValue<CSAMPLE_GAIN> send(pGroupState->prev_send,
+             send_current,
+             engineParameters.framesPerBuffer());
+@@ -261,13 +322,33 @@
+             bufferedSampleRight = right;
+         }
+ 
++        std::array<CSAMPLE, 2> feedbackSample{bufferedSampleLeft, bufferedSampleRight};
++        if (pitchStep > 0) {
++            // Two moving read taps with complementary Hann weights keep the
++            // feedback pitched up as each tap wraps. Use the existing ring so
++            // the first echo has no pitch-shifter latency.
++            const double phase = pGroupState->pitchPhase;
++            const double otherPhase = phase < 0.5 ? phase + 0.5 : phase - 0.5;
++            const auto mainTap = fractionalFeedbackTap(*pGroupState, ringSamples,
++                    pitchCentre + (0.5 - phase) * pitchWindow);
++            const auto otherTap = fractionalFeedbackTap(*pGroupState, ringSamples,
++                    pitchCentre + (0.5 - otherPhase) * pitchWindow);
++            const auto mainGain = static_cast<CSAMPLE_GAIN>(
++                    0.5 - 0.5 * std::cos(2.0 * std::numbers::pi * phase));
++            for (size_t channel = 0; channel < feedbackSample.size(); ++channel) {
++                feedbackSample[channel] = std::lerp(otherTap[channel], mainTap[channel], mainGain);
++            }
++            pGroupState->pitchPhase += pitchStep;
++            if (pGroupState->pitchPhase >= 1.0) pGroupState->pitchPhase -= 1.0;
++        }
++
+         // Actual delays distort and saturate, so clamp the buffer here.
+         pGroupState->delay_buf[pGroupState->write_position] = SampleUtil::clampSample(
+                 pInput[i] * send_ramped +
+-                bufferedSampleLeft * feedback_ramped);
++                feedbackSample[0] * feedback_ramped);
+         pGroupState->delay_buf[pGroupState->write_position + 1] = SampleUtil::clampSample(
+                 pInput[i + 1] * send_ramped +
+-                bufferedSampleRight * feedback_ramped);
++                feedbackSample[1] * feedback_ramped);
+ 
+         // Pingpong the output.  If the pingpong value is zero, all of the
+         // math below should result in a simple copy of delay buf to pOutput.
+diff --git a/src/effects/backends/builtin/echoeffect.h b/src/effects/backends/builtin/echoeffect.h
+--- a/src/effects/backends/builtin/echoeffect.h
++++ b/src/effects/backends/builtin/echoeffect.h
+@@ -40,6 +40,7 @@
+     void clearFeedbackHistory() {
+         highPassInput.fill(0);
+         highPassOutput.fill(0);
++        pitchPhase = 0.0;
+     }
+ 
+     mixxx::SampleBuffer delay_buf;
+@@ -52,6 +53,7 @@
+     int ping_pong;
+     std::array<CSAMPLE, 2> highPassInput{};
+     std::array<CSAMPLE, 2> highPassOutput{};
++    double pitchPhase = 0.0;
+ };
+ 
+ class EchoEffect : public EffectProcessorImpl<EchoGroupState> {
+@@ -86,6 +88,7 @@
+     EngineEffectParameterPointer m_pTripletParameter;
+     EngineEffectParameterPointer m_pExactTimeParameter;
+     EngineEffectParameterPointer m_pLowCutFrequency;
++    EngineEffectParameterPointer m_pPitch;
+ 
+     DISALLOW_COPY_AND_ASSIGN(EchoEffect);
+ };
+@@ -96,3 +99,9 @@
+     static QString getId();
+     static EffectManifestPointer getManifest();
+ };
++
++class SpiralEffect final : public EchoEffect {
++  public:
++    static QString getId();
++    static EffectManifestPointer getManifest();
++};
+diff --git a/src/effects/backends/builtin/rolleffect.cpp b/src/effects/backends/builtin/rolleffect.cpp
+--- a/src/effects/backends/builtin/rolleffect.cpp
++++ b/src/effects/backends/builtin/rolleffect.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "effects/rx3beatfxtiming.h"
+ #include "engine/effects/engineeffectparameter.h"
++#include "util/rampingvalue.h"
+ 
+ RollGroupState::RollGroupState(const mixxx::EngineParameters& engineParameters)
+         : EffectState(engineParameters),
+@@ -54,9 +55,34 @@
+     return manifest;
+ }
+ 
++QString HelixEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.helix");
++}
++
++EffectManifestPointer HelixEffect::getManifest() {
++    auto manifest = RollEffect::getManifest();
++    manifest->setId(getId());
++    manifest->setName(QObject::tr("Helix"));
++    manifest->setShortName(QObject::tr("Helix"));
++    manifest->setDescription(QObject::tr(
++            "Captures a beat loop and blends the held audio with the live signal."));
++    manifest->setMetaknobDefault(1.0);
++
++    auto hold = manifest->addParameter();
++    hold->setId("hold");
++    hold->setName(QObject::tr("Hold"));
++    hold->setShortName(QObject::tr("Hold"));
++    hold->setDescription(QObject::tr("Amount of captured audio to blend with the live sound."));
++    hold->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
++    hold->setDefaultLinkType(EffectManifestParameter::LinkType::Linked);
++    hold->setRange(0, 1, 1);
++    return manifest;
++}
++
+ void RollEffect::loadEngineEffectParameters(
+         const QMap<QString, EngineEffectParameterPointer>& parameters) {
+     m_pBeats = parameters.value("beats");
++    m_pHold = parameters.value("hold");
+ }
+ 
+ void RollEffect::processChannel(RollGroupState* pState,
+@@ -100,6 +126,8 @@
+     const auto transitionFrames = std::max<SINT>(1,
+             std::min(static_cast<SINT>(sampleRate * 0.0015), pState->periodFrames / 4));
+     const bool overlay = m_outputMode == OutputMode::Overlay;
++    const auto holdTarget = m_pHold ? static_cast<CSAMPLE_GAIN>(m_pHold->value()) : 1.0f;
++    const RampingValue<CSAMPLE_GAIN> hold(pState->previousHold, holdTarget, frames);
+     for (SINT frame = 0; frame < frames; ++frame) {
+         const SINT offset = pState->position * channels;
+         const auto weight = static_cast<CSAMPLE_GAIN>(pState->transitionLeft) / transitionFrames;
+@@ -111,9 +139,9 @@
+                     : pState->capture[offset + channel];
+             const auto rolled = target * (1 - weight) +
+                     pState->transitionFrom[channel] * weight;
+-            // The chain adds the dry path. Roll emits a delta to replace the
+-            // live audio; Slip Roll emits just the loop, at the unit mix level.
+-            pOutput[sample] = overlay ? rolled : rolled - pInput[sample];
++            // The chain adds the dry path. The delta replaces the live sound,
++            // or blends it with the loop when Helix's Hold is below full.
++            pOutput[sample] = overlay ? rolled : (rolled - pInput[sample]) * hold.getNth(frame);
+             pState->previousOutput[channel] = rolled;
+         }
+         if (pState->transitionLeft > 0) --pState->transitionLeft;
+@@ -126,6 +154,7 @@
+             pState->transitionLeft = transitionFrames;
+         }
+     }
++    pState->previousHold = holdTarget;
+ 
+     if (disabling) {
+         SampleUtil::applyRampingGain(pOutput, 1.0, 0.0, engineParameters.samplesPerBuffer());
+diff --git a/src/effects/backends/builtin/rolleffect.h b/src/effects/backends/builtin/rolleffect.h
+--- a/src/effects/backends/builtin/rolleffect.h
++++ b/src/effects/backends/builtin/rolleffect.h
+@@ -17,6 +17,7 @@
+     SINT position = 0;
+     SINT transitionLeft = 0;
+     bool repeating = false;
++    CSAMPLE_GAIN previousHold = 1.0f;
+     std::array<CSAMPLE, kChannels> previousOutput{};
+     std::array<CSAMPLE, kChannels> transitionFrom{};
+ };
+@@ -45,6 +46,7 @@
+   private:
+     const OutputMode m_outputMode = OutputMode::Replace;
+     EngineEffectParameterPointer m_pBeats;
++    EngineEffectParameterPointer m_pHold;
+ };
+ 
+ class SlipRollEffect final : public RollEffect {
+@@ -55,3 +57,9 @@
+     static QString getId();
+     static EffectManifestPointer getManifest();
+ };
++
++class HelixEffect final : public RollEffect {
++  public:
++    static QString getId();
++    static EffectManifestPointer getManifest();
++};
+diff --git a/src/effects/rx3beatfxtiming.h b/src/effects/rx3beatfxtiming.h
+--- a/src/effects/rx3beatfxtiming.h
++++ b/src/effects/rx3beatfxtiming.h
+@@ -11,7 +11,8 @@
+ 
+ inline bool isEchoEffect(const QString& id) {
+     return id == QStringLiteral("org.mixxx.effects.echo") ||
+-            id == QStringLiteral("org.mixxx.effects.lowcutecho");
++            id == QStringLiteral("org.mixxx.effects.lowcutecho") ||
++            id == QStringLiteral("org.mixxx.effects.spiral");
+ }
+ 
+ // X-PAD cells specify exact periods. Keep the legacy knob quantization available
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -118,7 +118,10 @@
+         for (auto* action : menu->actions())
+             if (action->data().toString() == manifest->uniqueId()) selected = action;
+         ASSERT_TRUE(selected);
+-        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(selected).center());
++        // The offscreen popup can scroll when the list grows. Select the
++        // action through the menu without relying on its screen coordinates.
++        menu->setActiveAction(selected);
++        QTest::keyClick(menu, Qt::Key_Return);
+         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+         QCoreApplication::processEvents();
+     }
+@@ -815,7 +818,7 @@
+         QCoreApplication::processEvents();
+         auto* menu = panel.findChild<QMenu*>("RX3BankEffectMenu");
+         ASSERT_TRUE(menu); ASSERT_TRUE(menu->isVisible());
+-        EXPECT_EQ(11, menu->actions().size());
++        EXPECT_EQ(13, menu->actions().size());
+         for (auto* action : menu->actions()) {
+             const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(action->data().toString());
+             ASSERT_TRUE(manifest);
+@@ -853,8 +856,9 @@
+     SkinContext context(config(), QString()); QDomDocument node;
+     ASSERT_TRUE(node.setContent(QStringLiteral("<EffectSelector><EffectUnit>1</EffectUnit><Effect>1</Effect></EffectSelector>")));
+     rx3.setup(node.documentElement(), context); generic.setup(node.documentElement(), context);
+-    EXPECT_EQ(12, rx3.count()); // Eleven processors plus the no-effect item.
+-    for (const auto& id : {LowCutEchoEffect::getId(), RollEffect::getId(), SlipRollEffect::getId()}) {
++    EXPECT_EQ(14, rx3.count()); // Thirteen processors plus the no-effect item.
++    for (const auto& id : {LowCutEchoEffect::getId(), RollEffect::getId(), SlipRollEffect::getId(),
++                 SpiralEffect::getId(), HelixEffect::getId()}) {
+         const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(id);
+         ASSERT_TRUE(manifest);
+         EXPECT_GT(rx3.findData(manifest->uniqueId()), 0);
+@@ -1554,6 +1558,125 @@
+         EXPECT_GT(dry.front(), -0.1f);
+         EXPECT_FLOAT_EQ(-0.25f, dry.back());
+     }
++}
++
++TEST_F(Rx3BeatFxTest, SpiralBankAndXPadSetTheEchoDelayAndRaiseTheFeedbackPitch) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    choose(panel, 0, SpiralEffect::getId());
++    const auto spiral = effects->getBackendManager()->getManifestFromUniqueId(SpiralEffect::getId());
++    ASSERT_TRUE(spiral);
++    ASSERT_EQ(spiral->uniqueId(), panel.bankId(0));
++    QTest::mouseClick(bank(panel, 0), Qt::LeftButton);
++    ASSERT_EQ(1, enabled());
++    ASSERT_EQ(SpiralEffect::getId(), slot->id());
++    ASSERT_EQ(QStringLiteral("delay_time"), panel.parameterId());
++    ASSERT_DOUBLE_EQ(3, rx3FxParameter(slot, "pitch")->getValue());
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    panel.setAmount(1);
++
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    const auto silence = [](int) { return 0.0f; };
++    for (const auto& [cell, beats] : {std::pair{2, 0.25}, std::pair{4, 0.75}}) {
++        const QPoint position(pad->width() * (2 * cell + 1) / 16, pad->height() / 2);
++        QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier, position);
++        ASSERT_EQ(1, enabled());
++        ASSERT_DOUBLE_EQ(beats, rx3FxParameter(slot, "delay_time")->getValue());
++        renderBeatFx(1024, silence);
++        renderBeatFx(256, [](int frame) { return frame == 0 ? 0.25f : 0.0f; });
++        QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, position);
++        ASSERT_EQ(0, enabled());
++        const auto audio = renderBeatFx(7 * 48000, silence);
++        const int firstRepeat = static_cast<int>(beats * 24000) - 256;
++        EXPECT_NEAR(audio[2 * (firstRepeat - 1)], 0, 0.0001);
++        EXPECT_NEAR(audio[2 * firstRepeat], 0.25, 0.0001);
++        EXPECT_EQ(spiral->uniqueId(), panel.bankId(0));
++    }
++
++    // A sustained tone exposes the pitch change inside the feedback path.
++    // Compare the middle of each repeat, away from the grain boundaries.
++    constexpr int sampleRate = 48000;
++    constexpr int delay = 18000;
++    constexpr double frequency = 400;
++    const auto pitch = frequency * std::exp2(3.0 / 12);
++    const auto radians = 2 * std::numbers::pi * frequency / sampleRate;
++    GroupFeatureState features;
++    features.beat_length = GroupFeatureBeatLength{0.5, 1};
++    const auto audio = renderFx<SpiralEffect, EchoGroupState>(
++            slot, sampleRate, 3 * delay, features, [radians](int frame) {
++                return frame < 9600 ? static_cast<CSAMPLE>(0.2 * std::sin(frame * radians)) : 0.0f;
++            });
++    const auto powerAt = [&](int start, double hz) {
++        double sine = 0;
++        double cosine = 0;
++        for (int frame = start + 2800; frame < start + 6800; ++frame) {
++            const auto phase = 2 * std::numbers::pi * hz * frame / sampleRate;
++            sine += audio[2 * frame] * std::sin(phase);
++            cosine += audio[2 * frame] * std::cos(phase);
++        }
++        return sine * sine + cosine * cosine;
++    };
++    EXPECT_GT(powerAt(delay, frequency), 8 * powerAt(delay, pitch));
++    EXPECT_GT(powerAt(2 * delay, pitch), 8 * powerAt(2 * delay, frequency));
++    EXPECT_GT(powerAt(2 * delay, pitch), 1);
++}
++
++TEST_F(Rx3BeatFxTest, HelixBankAndXPadCaptureTheSelectedLengthAndBlendWithHold) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    choose(panel, 1, HelixEffect::getId());
++    const auto helix = effects->getBackendManager()->getManifestFromUniqueId(HelixEffect::getId());
++    ASSERT_TRUE(helix);
++    ASSERT_EQ(helix->uniqueId(), panel.bankId(1));
++    QTest::mouseClick(bank(panel, 1), Qt::LeftButton);
++    ASSERT_EQ(1, enabled());
++    ASSERT_EQ(HelixEffect::getId(), slot->id());
++    ASSERT_EQ(QStringLiteral("beats"), panel.parameterId());
++    ASSERT_DOUBLE_EQ(1, rx3FxParameter(slot, "hold")->getValue());
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    panel.setAmount(1);
++    panel.setActive(false);
++
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    const QPoint halfBeat(pad->width() * 7 / 16, pad->height() / 2);
++    const QPoint twoBeats(pad->width() * 13 / 16, pad->height() / 2);
++    QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier, halfBeat);
++    ASSERT_EQ(1, enabled());
++    ASSERT_DOUBLE_EQ(0.5, rx3FxParameter(slot, "beats")->getValue());
++    const auto checkCapture = [&](int period, CSAMPLE level, double hold) {
++        const auto input = [period, level](int frame) {
++            return frame < period
++                    ? level + static_cast<CSAMPLE>(frame % 73) * 0.001f
++                    : -0.2f + static_cast<CSAMPLE>(frame % 257) * 0.0004f;
++        };
++        const auto audio = renderBeatFx(3 * period, input);
++        constexpr int probe = 128;
++        EXPECT_NEAR(audio[2 * probe], input(probe), 0.0001);
++        for (const auto frame : {period + probe, 2 * period + probe}) {
++            EXPECT_NEAR(audio[2 * frame], std::lerp(double(input(frame)), double(input(probe)), hold), 0.0001);
++        }
++    };
++    checkCapture(12000, 0.15f, 1);
++
++    QMouseEvent move(QEvent::MouseMove, QPointF(twoBeats), pad->mapToGlobal(twoBeats),
++            Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
++    QCoreApplication::sendEvent(pad, &move);
++    ASSERT_EQ(1, enabled());
++    ASSERT_DOUBLE_EQ(2, rx3FxParameter(slot, "beats")->getValue());
++    rx3SetFxParameter(slot, "hold", 0.5);
++    ASSERT_DOUBLE_EQ(0.5, rx3FxParameter(slot, "hold")->getValue());
++    checkCapture(48000, 0.35f, 0.5);
++    QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, twoBeats);
++    ASSERT_EQ(0, enabled());
++    EXPECT_EQ(helix->uniqueId(), panel.bankId(1));
++    const auto live = renderBeatFx(512, [](int) { return -0.25f; });
++    EXPECT_FLOAT_EQ(-0.25f, live.back());
+ }
+ 
+ TEST_F(Rx3BeatFxTest, FlangerDspAndReadoutUseExactPadCycleWithLegacyTimingAvailable) {
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -14,6 +14,7 @@
+     static const QStringList ids{
+             "org.mixxx.effects.echo", "org.mixxx.effects.reverb",
+             "org.mixxx.effects.lowcutecho", "org.mixxx.effects.roll", "org.mixxx.effects.sliproll",
++            "org.mixxx.effects.spiral", "org.mixxx.effects.helix",
+             "org.mixxx.effects.flanger", "org.mixxx.effects.phaser",
+             "org.mixxx.effects.filter", "org.mixxx.effects.pitchshift",
+             "org.mixxx.effects.tremolo", "org.mixxx.effects.glitch"};
+@@ -68,7 +69,8 @@
+     // voicings of Mixxx's DSP, not measured models of the hardware algorithms.
+     // Keep the unit's LEVEL/DEPTH mix independent from TIME / X-PAD.
+     if (rx3::isEchoEffect(manifest->id())) {
+-        rx3SetFxParameter(slot, "feedback_amount", 0.55);
++        rx3SetFxParameter(slot, "feedback_amount",
++                manifest->id() == QStringLiteral("org.mixxx.effects.spiral") ? 0.6 : 0.55);
+         rx3SetFxParameter(slot, "pingpong_amount", 0);
+     } else if (manifest->id().endsWith(".reverb")) {
+         rx3SetFxParameter(slot, "decay", 0.6);
+diff --git a/src/widget/wrx3beatfx.h b/src/widget/wrx3beatfx.h
+--- a/src/widget/wrx3beatfx.h
++++ b/src/widget/wrx3beatfx.h
+@@ -637,7 +637,8 @@
+                 const bool echo = rx3::isEchoEffect(m_slot->id());
+                 const bool hasCaptureBuffer = echo ||
+                         m_slot->id() == QStringLiteral("org.mixxx.effects.roll") ||
+-                        m_slot->id() == QStringLiteral("org.mixxx.effects.sliproll");
++                        m_slot->id() == QStringLiteral("org.mixxx.effects.sliproll") ||
++                        m_slot->id() == QStringLiteral("org.mixxx.effects.helix");
+                 const bool flanger = m_slot->id().endsWith(".flanger") && manifest->id() == "speed";
+                 QList<WRx3XPad::Cell> cells;
+                 auto layout = WRx3XPad::Layout::Continuous;
