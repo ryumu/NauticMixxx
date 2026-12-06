@@ -83,6 +83,7 @@ NauticFLX4Browser.back = function(_channel, _control, value) {
 
 // Context-aware press is completed on release, after the hold is classified.
 NauticFLX4Browser.shortPress = NauticFLX4Browser.enter;
+NauticFLX4Browser.shiftedShortPress = NauticFLX4Browser.back;
 NauticFLX4Browser.originalTurn = NauticFLX4Browser.turn;
 NauticFLX4Browser.enter = function(channel, control, value, status, group) {
     NauticRX3Encoder.press(NauticFLX4Browser, value, status || 0x90, false);

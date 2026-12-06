@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Restore FLX4 SHIFT + BROWSE short presses to BACK while preserving the held SHORTCUT gesture and preventing duplicate or covered-page navigation.
+
+- Increase Smart CFX filter resonance to Q=1.5 across all three presets while preserving center bypass and previous QuickEffect settings on disable.
+
+- Add DJM-inspired Beat FX starting points for ECHO, REVERB, FLANGER and PHASER, with softer reverb highs and controlled echo decay. Match FLANGER DSP cycles to exact short and 3/4-beat X-PAD selections, and allow BEAT buttons to reach 8 and 16 beats. These use Mixxx DSP and await listening comparison with hardware.
+
 - Update USB play history incrementally by session and track ID instead of rescanning every played track and catalog each second. Preserve playback order, deduplication, save retries and device replacement isolation.
 
 - Retain browser waveform and artwork caches across playlist, search and screen changes. Adapt their byte budgets to total and available RAM, evict old entries under pressure, and show USB artwork in regular, expanded and search track lists.

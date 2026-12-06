@@ -1,0 +1,376 @@
+diff --git a/src/effects/backends/builtin/flangereffect.cpp b/src/effects/backends/builtin/flangereffect.cpp
+--- a/src/effects/backends/builtin/flangereffect.cpp
++++ b/src/effects/backends/builtin/flangereffect.cpp
+@@ -1,6 +1,7 @@
+ #include "effects/backends/builtin/flangereffect.h"
+ 
+ #include "effects/backends/effectmanifest.h"
++#include "effects/rx3beatfxtiming.h"
+ #include "engine/effects/engineeffectparameter.h"
+ #include "util/math.h"
+ 
+@@ -38,10 +39,11 @@
+     speed->setShortName(QObject::tr("Speed"));
+     speed->setDescription(QObject::tr(
+             "Speed of the LFO (low frequency oscillator)\n"
+-            "32 - 1/4 beats rounded to 1/2 beat per LFO cycle if tempo is detected\n"
+-            "1/32 - 4 Hz if no tempo is detected"));
++            "1/16 - 32 beats with exact X-PAD timing if tempo is detected\n"
++            "1/16 - 32 seconds with exact X-PAD timing if no tempo is detected"));
+     speed->setValueScaler(EffectManifestParameter::ValueScaler::LogarithmicInverse);
+-    speed->setRange(kMinLfoBeats, 8, kMaxLfoBeats);
++    speed->setUnitsHint(EffectManifestParameter::UnitsHint::Beats);
++    speed->setRange(1.0 / 16, 8, kMaxLfoBeats);
+ 
+     EffectManifestParameterPointer width = pManifest->addParameter();
+     width->setId("width");
+@@ -95,6 +97,7 @@
+     triplet->setUnitsHint(EffectManifestParameter::UnitsHint::Unknown);
+     triplet->setRange(0, 0, 1);
+ 
++    rx3::addExactBeatTiming(pManifest);
+     return pManifest;
+ }
+ 
+@@ -106,6 +109,7 @@
+     m_pRegenParameter = parameters.value("regen");
+     m_pMixParameter = parameters.value("mix");
+     m_pTripletParameter = parameters.value("triplet");
++    m_pExactTimeParameter = parameters.value("rx3_exact_time");
+ }
+ 
+ void FlangerEffect::processChannel(
+@@ -115,22 +119,12 @@
+         const mixxx::EngineParameters& engineParameters,
+         const EffectEnableState enableState,
+         const GroupFeatureState& groupFeatures) {
+-    double lfoPeriodParameter = m_pSpeedParameter->value();
+-    double lfoPeriodFrames;
+-    if (groupFeatures.beat_length.has_value()) {
+-        // lfoPeriodParameter is a number of beats
+-        lfoPeriodParameter = std::max(roundToFraction(lfoPeriodParameter, 2.0), kMinLfoBeats);
+-        if (m_pTripletParameter->toBool()) {
+-            lfoPeriodParameter /= 3.0;
+-        }
+-        lfoPeriodFrames = lfoPeriodParameter *
+-                groupFeatures.beat_length->seconds *
+-                engineParameters.sampleRate();
+-    } else {
+-        // lfoPeriodParameter is a number of seconds
+-        lfoPeriodFrames = std::max(lfoPeriodParameter, kMinLfoBeats) *
+-                engineParameters.sampleRate();
+-    }
++    const bool beatTime = groupFeatures.beat_length.has_value();
++    const double lfoPeriodParameter = rx3::phaserPeriod(m_pSpeedParameter->value(),
++            beatTime, m_pTripletParameter->toBool(), m_pExactTimeParameter->toBool());
++    const double lfoPeriodFrames = lfoPeriodParameter *
++            (beatTime ? groupFeatures.beat_length->seconds : 1.0) *
++            engineParameters.sampleRate();
+ 
+     // When the period is changed, the position of the sound shouldn't
+     // so time need to be recalculated
+diff --git a/src/effects/backends/builtin/flangereffect.h b/src/effects/backends/builtin/flangereffect.h
+--- a/src/effects/backends/builtin/flangereffect.h
++++ b/src/effects/backends/builtin/flangereffect.h
+@@ -75,6 +75,7 @@
+     EngineEffectParameterPointer m_pRegenParameter;
+     EngineEffectParameterPointer m_pMixParameter;
+     EngineEffectParameterPointer m_pTripletParameter;
++    EngineEffectParameterPointer m_pExactTimeParameter;
+ 
+     DISALLOW_COPY_AND_ASSIGN(FlangerEffect);
+ };
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -6,6 +6,7 @@
+ #include "effects/backends/builtin/filtereffect.h"
+ #include "effects/backends/builtin/reverbeffect.h"
+ #include "effects/backends/builtin/echoeffect.h"
++#include "effects/backends/builtin/flangereffect.h"
+ #include "effects/backends/builtin/tremoloeffect.h"
+ #include "engine/effects/engineeffectparameter.h"
+ #include "engine/effects/engineeffectsmanager.h"
+@@ -717,7 +718,7 @@
+     EXPECT_EQ(0, enabled());
+     capture("reverb-released");
+     load("org.mixxx.effects.flanger");
+-    EXPECT_EQ(WRx3XPad::Layout::Continuous, pad->presentation());
++    EXPECT_EQ(WRx3XPad::Layout::Beats, pad->presentation());
+     load("org.mixxx.effects.phaser");
+     EXPECT_EQ(WRx3XPad::Layout::Beats, pad->presentation());
+ }
+@@ -1150,3 +1151,186 @@
+         if (block == 5) EXPECT_FLOAT_EQ(.875f, state.delay_buf[state.delay_buf.size() - 1]);
+     }
+ }
++
++
++TEST_F(Rx3BeatFxTest, PerformanceEchoKeepsDryLevelAndFadesAfterInputStops) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
++            "org.mixxx.effects.echo"), true);
++    panel.setAmount(0.5);
++    rx3SetFxParameter(slot, "delay_time", 0.5);
++    rx3SetFxParameter(slot, "rx3_exact_time", 1);
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    auto* engine = effects->getEngineEffectsManager();
++    const auto handle = factory->getOrCreateHandle("[MasterOutput]");
++    mixxx::SampleBuffer buffer(512);
++    std::vector<CSAMPLE> audio;
++    constexpr int impulse = 1024;
++    constexpr int delay = 12000;
++    for (int offset = 0; offset < impulse + 5 * delay; offset += 256) {
++        SampleUtil::clear(buffer.data(), 512);
++        if (offset == impulse) buffer[0] = buffer[1] = 0.25;
++        engine->onCallbackStart();
++        engine->processPostFaderInPlace(handle, handle, buffer.data(), 512,
++                mixxx::audio::SampleRate(48000), {});
++        audio.insert(audio.end(), buffer.data(), buffer.data() + 512);
++    }
++    EXPECT_NEAR(audio[2 * impulse], 0.25, 0.0001);
++    for (int repeat = 1; repeat <= 4; ++repeat) {
++        EXPECT_NEAR(audio[2 * (impulse + repeat * delay)],
++                0.125 * std::pow(0.55, repeat - 1), 0.0001);
++    }
++}
++
++TEST_F(Rx3BeatFxTest, PerformanceReverbSoftensHighFrequencyTail) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
++            "org.mixxx.effects.reverb"), false);
++    for (int sampleRate : {44100, 48000}) {
++        const auto source = [sampleRate](int frame) -> CSAMPLE {
++            return frame < sampleRate / 5
++                    ? 0.1 * std::sin(frame * 2 * 3.141592653589793 * 8000 / sampleRate) : 0;
++        };
++        const auto tailEnergy = [sampleRate](const std::vector<CSAMPLE>& audio) {
++            double energy = 0;
++            for (size_t i = sampleRate; i < audio.size(); ++i) energy += audio[i] * audio[i];
++            return energy;
++        };
++        rx3SetFxParameter(slot, "bandwidth", 0.85);
++        rx3SetFxParameter(slot, "damping", 0.45);
++        const double softened = tailEnergy(renderFx<ReverbEffect, ReverbGroupState>(
++                slot, sampleRate, sampleRate * 2, {}, source));
++        rx3SetFxParameter(slot, "bandwidth", 1);
++        rx3SetFxParameter(slot, "damping", 0);
++        const double bright = tailEnergy(renderFx<ReverbEffect, ReverbGroupState>(
++                slot, sampleRate, sampleRate * 2, {}, source));
++        EXPECT_GT(softened, 1e-9);
++        EXPECT_LT(softened, bright);
++    }
++}
++
++TEST_F(Rx3BeatFxTest, FlangerDspAndReadoutUseExactPadCycleWithLegacyTimingAvailable) {
++    QWidget parent;
++    auto* readout = new WLabel(&parent);
++    readout->setObjectName("RX3BeatFxBeat");
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
++            "org.mixxx.effects.flanger"), false);
++    for (int sampleRate : {44100, 48000, 96000}) {
++        for (double beats : {1.0 / 16, 1.0 / 8, 0.75, 4.0, 8.0, 16.0}) {
++            auto* pad = static_cast<WRx3XPad*>(panel.findChild<QSlider*>("RX3XPadSlider"));
++            ASSERT_TRUE(pad);
++            ASSERT_TRUE(pad->activateCell);
++            pad->activateCell(beats);
++            rx3SetFxParameter(slot, "triplet", 1);
++            QMap<QString, EngineEffectParameterPointer> parameters;
++            const auto processorManifest = FlangerEffect::getManifest();
++            for (const auto& manifest : processorManifest->parameters()) {
++                auto parameter = EngineEffectParameterPointer(new EngineEffectParameter(manifest));
++                parameter->setValue(rx3FxParameter(slot, manifest->id())->getValue());
++                parameters.insert(manifest->id(), parameter);
++            }
++            FlangerEffect processor;
++            processor.loadEngineEffectParameters(parameters);
++            const mixxx::EngineParameters engineParameters(mixxx::audio::SampleRate(sampleRate), 256);
++            FlangerGroupState state(engineParameters);
++            mixxx::SampleBuffer input(512), output(512);
++            SampleUtil::clear(input.data(), 512);
++            GroupFeatureState features;
++            features.beat_length = GroupFeatureBeatLength{0.5, 1};
++            processor.processChannel(&state, input.data(), output.data(), engineParameters,
++                    EffectEnableState::Enabling, features);
++            EXPECT_DOUBLE_EQ(beats * 0.5 * sampleRate, state.previousPeriodFrames);
++            parameters["rx3_exact_time"]->setValue(0);
++            processor.processChannel(&state, input.data(), output.data(), engineParameters,
++                    EffectEnableState::Enabled, features);
++            EXPECT_NEAR(std::max(0.25, std::round(beats * 2) / 2) / 3 * 0.5 * sampleRate,
++                    state.previousPeriodFrames, 1e-6);
++        }
++    }
++    // Flanger now offers beat cells instead of an unsnapped continuous pad.
++    auto* pad = static_cast<WRx3XPad*>(panel.findChild<QSlider*>("RX3XPadSlider"));
++    ASSERT_EQ(8, pad->cells().size());
++    EXPECT_TRUE(pad->cells().at(0).enabled);
++    EXPECT_TRUE(pad->cells().at(1).enabled);
++    pad->activateCell(0.75);
++    QCoreApplication::processEvents();
++    EXPECT_TRUE(readoutText(readout).startsWith("0.75"));
++}
++
++TEST_F(Rx3BeatFxTest, PerformanceProfilesDoNotChangeGenericEffectsOrSameEffectRegistration) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    load("org.mixxx.effects.echo");
++    const double genericFeedback = rx3FxParameter(slot, "feedback_amount")->getValue();
++    EXPECT_NEAR(genericFeedback, std::pow(10.0, -3.0 / 20), 1e-9);
++    rx3SetFxParameter(slot, "feedback_amount", 0.31);
++    panel.registerBank(0, slot->getManifest());
++    panel.selectEffect(slot->getManifest(), false);
++    EXPECT_DOUBLE_EQ(0.31, rx3FxParameter(slot, "feedback_amount")->getValue());
++    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
++            "org.mixxx.effects.reverb"), false);
++    panel.recallBank(0);
++    EXPECT_DOUBLE_EQ(0.55, rx3FxParameter(slot, "feedback_amount")->getValue());
++    // A plain effect load still uses the original manifest defaults.
++    load("org.mixxx.effects.echo");
++    EXPECT_DOUBLE_EQ(genericFeedback, rx3FxParameter(slot, "feedback_amount")->getValue());
++}
++
++
++TEST_F(Rx3BeatFxTest, FlangerBeatButtonsReachSixteenBeatsWithoutExpandingXPad) {
++    QWidget parent;
++    auto* beat = new WLabel(&parent);
++    beat->setObjectName("RX3BeatFxBeat");
++    auto* milliseconds = new WLabel(&parent);
++    milliseconds->setObjectName("RX3BeatFxMilliseconds");
++    ControlObject bpm(ConfigKey("[RX3Display]", "master_bpm"), false, false, false, 120);
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
++            "org.mixxx.effects.flanger"), false);
++    auto* pad = dynamic_cast<WRx3XPad*>(panel.findChild<QSlider*>("RX3XPadSlider"));
++    ASSERT_TRUE(pad);
++    ASSERT_EQ(8, pad->cells().size());
++    EXPECT_DOUBLE_EQ(4, pad->cells().last().target);
++    const auto pulse = [](int delta) {
++        ControlObject::set(ConfigKey("[RX3BeatFx]", "beat_step"), delta);
++        ControlObject::set(ConfigKey("[RX3BeatFx]", "beat_step"), 0);
++    };
++    const auto speed = rx3FxParameter(slot, "speed");
++    ASSERT_TRUE(speed);
++    EXPECT_DOUBLE_EQ(4, speed->getValue());
++    pulse(1);
++    EXPECT_DOUBLE_EQ(8, speed->getValue());
++    EXPECT_EQ("8 BEAT", readoutText(beat));
++    EXPECT_TRUE(readoutText(milliseconds).contains("4000"));
++    EXPECT_DOUBLE_EQ(0, enabled());
++    pulse(1);
++    EXPECT_DOUBLE_EQ(16, speed->getValue());
++    EXPECT_EQ("16 BEAT", readoutText(beat));
++    EXPECT_TRUE(readoutText(milliseconds).contains("8000"));
++    pulse(1);
++    EXPECT_DOUBLE_EQ(16, speed->getValue());
++    pulse(-1);
++    EXPECT_DOUBLE_EQ(8, speed->getValue());
++    pulse(-1);
++    EXPECT_DOUBLE_EQ(4, speed->getValue());
++    pulse(-100);
++    EXPECT_DOUBLE_EQ(1.0 / 16, speed->getValue());
++    pulse(-1);
++    EXPECT_DOUBLE_EQ(1.0 / 16, speed->getValue());
++    panel.setAmount(0.37);
++    panel.setActive(true);
++    pulse(100);
++    EXPECT_DOUBLE_EQ(16, speed->getValue());
++    EXPECT_DOUBLE_EQ(1, enabled());
++    EXPECT_DOUBLE_EQ(0.37, panel.amount());
++    EXPECT_DOUBLE_EQ(1, rx3FxParameter(slot, "rx3_exact_time")->getValue());
++    ASSERT_EQ(8, pad->cells().size());
++    EXPECT_DOUBLE_EQ(4, pad->cells().last().target);
++    ASSERT_TRUE(panel.positionPad(0.99));
++    EXPECT_DOUBLE_EQ(4, speed->getValue());
++}
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -63,6 +63,27 @@
+     for (const auto& id : {QString("send_amount"), QString("depth"), QString("mix")})
+         if (auto parameter = rx3FxParameter(slot, id))
+             rx3SetFxParameter(slot, id, parameter->manifest()->getMaximum());
++    // Performance starting points inspired by the DJM-900 family. These are
++    // voicings of Mixxx's DSP, not measured models of the hardware algorithms.
++    // Keep the unit's LEVEL/DEPTH mix independent from TIME / X-PAD.
++    if (manifest->id().endsWith(".echo")) {
++        rx3SetFxParameter(slot, "feedback_amount", 0.55);
++        rx3SetFxParameter(slot, "pingpong_amount", 0);
++    } else if (manifest->id().endsWith(".reverb")) {
++        rx3SetFxParameter(slot, "decay", 0.6);
++        rx3SetFxParameter(slot, "bandwidth", 0.85);
++        rx3SetFxParameter(slot, "damping", 0.45);
++    } else if (manifest->id().endsWith(".flanger")) {
++        rx3SetFxParameter(slot, "speed", 4);
++        rx3SetFxParameter(slot, "width", 2.5);
++        rx3SetFxParameter(slot, "manual", 2.7);
++        rx3SetFxParameter(slot, "regen", 0.45);
++        rx3SetFxParameter(slot, "rx3_exact_time", 1);
++    } else if (manifest->id().endsWith(".phaser")) {
++        rx3SetFxParameter(slot, "lfo_period", 4);
++        rx3SetFxParameter(slot, "feedback", 0.25);
++        rx3SetFxParameter(slot, "range", 0.8);
++    }
+     if (manifest->id().endsWith(".pitchshift")) {
+         rx3SetFxParameter(slot, "range", 1);
+         rx3SetFxParameter(slot, "pitch", 0);
+diff --git a/src/widget/wrx3beatfx.h b/src/widget/wrx3beatfx.h
+--- a/src/widget/wrx3beatfx.h
++++ b/src/widget/wrx3beatfx.h
+@@ -342,10 +342,10 @@
+             auto* proxy=new ControlProxy(key.group,key.item,this,ControlFlag::NoAssertIfMissing);
+             proxy->connectValueChanged(this,[this]{refresh();});
+         }
+-        if(m_slot && m_slot->isLoaded() && m_config->getValue(ConfigKey("[RX3BeatFx]","controls_version"),0)<1 &&
++        if(m_slot && m_slot->isLoaded() && m_config->getValue(ConfigKey("[RX3BeatFx]","controls_version"),0)<2 &&
+                 ControlObject::get(ConfigKey(unitGroup(),"enabled"))<=0)
+             rx3PrepareBeatFx(m_slot,m_slot->getManifest());
+-        m_config->setValue(ConfigKey("[RX3BeatFx]","controls_version"),1);
++        m_config->setValue(ConfigKey("[RX3BeatFx]","controls_version"),2);
+         setAmount(amount());
+         bindParameter();
+     }
+@@ -402,6 +402,20 @@
+     QString padValueText() const {return m_padValueText;}
+     void stepPad(int delta) {
+         if (!m_slot || !m_slot->isLoaded() || !m_pad->isEnabled() || !delta) return;
++        if (m_slot->id().endsWith(".flanger")) {
++            // BEAT buttons reach long sweeps independently of the X-PAD cells.
++            const auto speed = parameterForId(m_slot, "speed");
++            if (!speed || !m_pad->activateCell) return;
++            const QList<double> periods{1.0 / 16, 1.0 / 8, 0.25, 0.5, 0.75, 1, 2, 4, 8, 16};
++            int current = 0;
++            for (int index = 1; index < periods.size(); ++index)
++                if (std::abs(periods[index] - speed->getValue()) <
++                        std::abs(periods[current] - speed->getValue())) current = index;
++            const int last = int(periods.size()) - 1;
++            const int next = qBound(0, current + qBound(-last, delta, last), last);
++            m_pad->activateCell(periods[next]);
++            return;
++        }
+         const auto cells=m_pad->cells();
+         double position=m_pad->value()/1000.0;
+         if (cells.isEmpty()) position=qBound(0.0,position+delta*0.025,1.0);
+@@ -626,7 +640,7 @@
+                     for (int index = 0; index < 8; ++index) {
+                         double target = beats[index];
+                         double minimumBeat = manifest->getMinimum();
+-                        if (m_slot->id().endsWith(".echo") || m_slot->id().endsWith(".phaser")) minimumBeat = 1.0 / 16;
++                        if (m_slot->id().endsWith(".echo") || m_slot->id().endsWith(".phaser") || flanger) minimumBeat = 1.0 / 16;
+                         else if (m_slot->id().endsWith(".glitch")) minimumBeat = 0.125;
+                         else if (m_slot->id().endsWith(".tremolo")) {minimumBeat = 0; target = 1 / target;}
+                         const double bpm = effectBpm();
+@@ -661,8 +675,7 @@
+                     } else if (m_slot->id().endsWith(".phaser")) {
+                         value = rx3::phaserPeriod(value, beatTime, triplets, exactTime);
+                     } else if (flanger) {
+-                        value = qMax(0.25, beatTime ? std::round(value * 2) / 2 : value);
+-                        if (beatTime && triplets) value /= 3;
++                        value = rx3::phaserPeriod(value, beatTime, triplets, exactTime);
+                     } else if (m_slot->id().endsWith(".glitch")) {
+                         if (beatTime && quantized) {value = std::round(value * 8) / 8; if (triplets) value /= 3;}
+                         if (beatTime) value = qMax(0.125, value);

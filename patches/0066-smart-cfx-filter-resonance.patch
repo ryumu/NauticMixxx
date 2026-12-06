@@ -1,0 +1,11 @@
+diff --git a/src/widget/wrx3smartfx.h b/src/widget/wrx3smartfx.h
+--- a/src/widget/wrx3smartfx.h
++++ b/src/widget/wrx3smartfx.h
+@@ -137,6 +137,7 @@
+             chain->loadChainPreset(preset);
+             ControlObject::set(ConfigKey(chain->group(), "mix"), 1);
+             rx3SetBeatFxEnabled(chain->getEffectSlot(0), true);
++            rx3SetFxParameter(chain->getEffectSlot(0), "q", 1.5);
+             rx3SetBeatFxEnabled(chain->getEffectSlot(1), m_preset != 2);
+             rx3SetBeatFxEnabled(chain->getEffectSlot(2), false);
+             const auto space = chain->getEffectSlot(1);

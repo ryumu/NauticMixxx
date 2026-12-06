@@ -722,3 +722,36 @@ occupied endpoints, to avoid counting one extra pixel with Linux font substituti
   failure. Do not alter audio settings, display resolution or frame rate.
 - Test image reuse, invalidation, track lifetime, bounded allocation and pixel
   equivalence for all three waveform modes at fractional display scales.
+
+
+## 0065 — DJM-inspired Beat FX voicing and exact flanger timing
+
+- Voice explicit Beat FX selections with a 0.55 ECHO feedback ratio; REVERB
+  decay 0.6, bandwidth 0.85 and damping 0.45; a four-beat FLANGER with a
+  shorter delay sweep and 0.45 regeneration; and a four-beat PHASER with
+  moderate feedback. LEVEL/DEPTH remains the unit mix; TIME/X-PAD remains
+  independent. ECHO and REVERB retain the built-in dry-signal addition.
+- Let FLANGER BEAT buttons step through 8 and 16 beats above the four-beat
+  X-PAD limit, with matching readouts, bounded stepping and unchanged activation.
+- Support exact 1/16, 1/8 and 3/4-beat FLANGER X-PAD cycles in both the DSP
+  and readout, bypassing legacy half-beat/triplet rounding only when the
+  exact-timing parameter is enabled. Ordinary effect loading keeps its
+  existing defaults and legacy timing.
+- Apply the new voicing once to an inactive restored Beat FX slot, and on
+  new effect selections. Preserve live parameters when registering or
+  reselecting the same effect; leave Color FX / Smart CFX independent.
+- Reference: Pioneer DJ's [DJM-900NXS2 Operating Instructions, pp. 15–16](https://www.magnum.fr/download/materiel_manuels/pioneer_djm-900nxs2_manual_EN.pdf).
+  The manual documents control roles, not the internal DSP or numeric knob
+  curves. These values are starting points using Mixxx DSP, not a measured
+  hardware emulation. Listening and direct hardware comparison are pending;
+  no SPIRAL, DJM TRANS, or automatic Beat FILTER algorithm is added here.
+- Regress actual engine ECHO dry level / repeated decay after input stops,
+  rendered REVERB high-frequency tails at 44.1/48 kHz, FLANGER periods at
+  44.1/48/96 kHz, X-PAD availability/readout and ordinary-load isolation.
+
+
+## 0066 — Stronger Smart CFX filter resonance
+
+- Raise the filter Q from the built-in 0.707106781 default to 1.5 for all
+  three Smart CFX presets, on both channels. Keep cutoff curves, center
+  bypass, space effects and restoration of the previous QuickEffect state.

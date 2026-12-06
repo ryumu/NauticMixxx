@@ -57,7 +57,15 @@ NauticRX3Encoder.press = function(backend, value, status, shifted) {
     if (Date.now() - NauticRX3Encoder.started >= 2000) NauticRX3Encoder.longPress();
     engine.setValue("[RX3Info]", "hold", 0);
     NauticRX3Encoder.pressed = false;
-    if (NauticRX3Encoder.consumed || NauticRX3Encoder.moved || NauticRX3Encoder.shifted) return;
+    if (NauticRX3Encoder.consumed || NauticRX3Encoder.moved) return;
+    if (NauticRX3Encoder.shifted) {
+        // Adapters can restore their SHIFT short press without changing the
+        // shared long-press gesture or navigating behind an overlay.
+        if (backend.shiftedShortPress && engine.getValue("[RX3Info]", "visible") <= 0 &&
+                engine.getValue("[RX3Shortcut]", "visible") <= 0)
+            backend.shiftedShortPress(0, 0, 127);
+        return;
+    }
     if (engine.getValue("[RX3Info]", "visible") > 0) {
         engine.setValue("[RX3Info]", "enter", 1);engine.setValue("[RX3Info]", "enter", 0);
     } else if (engine.getValue("[RX3Shortcut]", "visible") > 0) {
