@@ -3285,7 +3285,7 @@ QComboBox#RX3BeatFxSelector QScrollBar::handle:vertical {
 }
 #RX3BeatFxCaption { min-height: 30px; max-height: 30px; font-size: 12px; color: #888; padding: 0; margin: 0; qproperty-alignment: 'AlignCenter'; }
 #RX3FxMaster { background: #000; color: #eee; border: 0; font-size: 24px; font-weight: normal; padding: 0; margin: 0; }
-#RX3FxMaster[displayValue="1"] { background: #007ce0; color: #fff; }
+#RX3FxMaster[routeAssigned="true"] { background: #007ce0; color: #fff; }
 #RX3BeatFxReadout { background: #000; border: 0; padding: 0 8px; margin: 0; qproperty-layoutSpacing: 0; qproperty-layoutAlignment: 'AlignTop'; }
 #RX3BeatFxBpmRow { qproperty-layoutSpacing: 2; qproperty-layoutAlignment: 'AlignHCenter | AlignVCenter'; }
 #RX3BeatFxBpm { font-family: 'Arial'; font-size: 29px; font-weight: normal; qproperty-alignment: 'AlignRight | AlignVCenter'; }

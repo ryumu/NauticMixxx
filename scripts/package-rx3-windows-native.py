@@ -17,8 +17,8 @@ NAME = f'NauticMixxx-{VERSION}-Windows-x64-Setup.exe'
 
 def patch_state():
     patches = sorted((ROOT / 'patches').glob('00[0-9][0-9]-*.patch'))
-    if len(patches) != 81:
-        raise ValueError('Expected eighty-one NauticMixxx patches')
+    if len(patches) != 82:
+        raise ValueError('Expected eighty-two NauticMixxx patches')
     return ','.join(digest(p).upper() for p in patches)
 
 

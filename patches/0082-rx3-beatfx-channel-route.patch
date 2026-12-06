@@ -1,0 +1,313 @@
+diff --git a/src/skin/legacy/legacyskinparser.cpp b/src/skin/legacy/legacyskinparser.cpp
+--- a/src/skin/legacy/legacyskinparser.cpp
++++ b/src/skin/legacy/legacyskinparser.cpp
+@@ -579,6 +579,9 @@
+         }
+     } else if (nodeName == "SliderComposed") {
+         result = wrapWidget(parseStandardWidget<WSliderComposed>(node));
++    } else if (nodeName == "PushButton" &&
++            m_pContext->selectBool(node, "Rx3BeatFxChannelButton", false)) {
++        result = wrapWidget(parseStandardWidget<WRx3BeatFxChannelButton>(node));
+     } else if (nodeName == "PushButton") {
+         result = wrapWidget(m_pContext->selectBool(node,"Rx3JumpPad",false)
+                         ? parseStandardWidget<WRx3JumpPad>(node)
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -1,7 +1,9 @@
+ #include <QtTest>
+ #include <QStackedWidget>
+ #include <QTextDocument>
++#include <algorithm>
+ #include <numbers>
++#include <tuple>
+ 
+ #include "test/mixxxtest.h"
+ #include "effects/backends/builtin/filtereffect.h"
+@@ -564,6 +566,80 @@
+     }
+ }
+ 
++TEST_F(Rx3BeatFxTest, HardwareChannelSelectionUpdatesReadoutAndRoutesAudio) {
++    const QString master = QStringLiteral("[Master]");
++    const QString masterOutput = QStringLiteral("[MasterOutput]");
++    const QString deck1 = QStringLiteral("[Channel1]");
++    const QString deck2 = QStringLiteral("[Channel2]");
++    const QString mic = QStringLiteral("[Microphone]");
++    const QString mic2 = QStringLiteral("[Microphone2]");
++    const QString aux = QStringLiteral("[Auxiliary1]");
++    for (const auto& group : {master, deck1, deck2, mic, mic2, aux}) {
++        effects->registerInputChannel(ChannelHandleAndGroup(factory->getOrCreateHandle(group), group));
++    }
++    ControlObject masterBpm(ConfigKey("[RX3Display]", "master_bpm"), false, false, false, 120);
++    ControlObject deck1Bpm(ConfigKey(deck1, "visual_bpm"), false, false, false, 110);
++    ControlObject deck2Bpm(ConfigKey(deck2, "visual_bpm"), false, false, false, 130);
++
++    QWidget canvas;
++    WRx3BeatFx panel(config(), effects.get(), &canvas);
++    WRx3BeatFxChannelButton channelButton(&canvas);
++    QDomDocument buttonXml;
++    ASSERT_TRUE(buttonXml.setContent(QByteArray(
++            "<PushButton><NumberStates>2</NumberStates>"
++            "<State><Number>0</Number><Text>NONE</Text></State>"
++            "<State><Number>1</Number><Text>MASTER</Text></State></PushButton>")));
++    SkinContext context(config(), QString());
++    channelButton.setup(buttonXml.documentElement(), context);
++    EXPECT_EQ("NONE", channelButton.accessibleName());
++
++    ControlObject::set(rx3BeatFxRouteKey(master), 1);
++    EXPECT_EQ("MASTER", channelButton.accessibleName());
++    ControlObject::set(rx3BeatFxRouteKey(masterOutput), 1);
++    ControlObject::set(rx3BeatFxRouteKey(mic), 1);
++
++    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(TransEffect::getId()), false);
++    panel.setAmount(1);
++    ASSERT_TRUE(panel.positionPad(0.05)); // 1/16 beat
++    panel.setActive(true);
++    const ConfigKey route("[RX3BeatFx]", "deck_route");
++    auto* engine = effects->getEngineEffectsManager();
++    const auto output = factory->getOrCreateHandle(masterOutput);
++    mixxx::SampleBuffer buffer(512);
++    GroupFeatureState features;
++    features.beat_length = GroupFeatureBeatLength{0.5, 1.0};
++    for (const auto& [mask, label, bpm] :
++            {std::tuple{1, "CH 1", 110.0}, {2, "CH 2", 130.0}, {3, "CH 1 + 2", 120.0}}) {
++        SCOPED_TRACE(label);
++        ControlObject::set(route, mask);
++        ControlObject::set(route, 0);
++        EXPECT_EQ(1, enabled());
++        EXPECT_EQ(label, channelButton.accessibleName());
++        EXPECT_TRUE(channelButton.property("routeAssigned").toBool());
++        EXPECT_DOUBLE_EQ(bpm, panel.effectBpm());
++        EXPECT_EQ(0, ControlObject::get(rx3BeatFxRouteKey(master)));
++        EXPECT_EQ(0, ControlObject::get(rx3BeatFxRouteKey(masterOutput)));
++        EXPECT_EQ(0, ControlObject::get(rx3BeatFxRouteKey(mic)));
++        for (const auto& [group, affected] : {std::pair{deck1, bool(mask & 1)}, {deck2, bool(mask & 2)}}) {
++            const auto input = factory->getOrCreateHandle(group);
++            double peakDifference = 0;
++            for (int block = 0; block < 20; ++block) {
++                std::fill_n(buffer.data(), buffer.size(), 0.25f);
++                engine->onCallbackStart();
++                engine->processPostFaderInPlace(input, output, buffer.data(), buffer.size(),
++                        mixxx::audio::SampleRate(48000), features);
++                if (block >= 4) {
++                    for (SINT sample = 0; sample < buffer.size(); ++sample) {
++                        peakDifference = std::max(peakDifference, std::abs(buffer[sample] - 0.25));
++                    }
++                }
++            }
++            if (affected) EXPECT_GT(peakDifference, 0.1);
++            else EXPECT_DOUBLE_EQ(0, peakDifference);
++        }
++    }
++}
++
+ TEST_F(Rx3BeatFxTest, HidingPressedXPadCancelsMomentaryEffectAndReadoutFollowsTime) {
+     QWidget parent;
+     auto* time = new WLabel(&parent); time->setObjectName("RX3BeatFxMilliseconds");
+@@ -604,10 +680,14 @@
+                 const auto children = node.firstChildElement("Children");
+                 for (auto child = children.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
+                     group->layout()->addWidget(create(child, group));
++            } else if (node.firstChildElement("Rx3BeatFxChannelButton").text() == "true") {
++                auto* button = new WRx3BeatFxChannelButton(owner);
++                button->setup(node, context);
++                widget = button;
+             } else if (node.tagName() == "PushButton") {
+                 auto* button = new QPushButton(owner); widget = button;
+                 button->setText(node.firstChildElement("State").firstChildElement("Text").text());
+-                button->setProperty("displayValue", name == "RX3FxMaster" || button->text() == "BEAT FX" ? 1 : 0);
++                button->setProperty("displayValue", button->text() == "BEAT FX" ? 1 : 0);
+             } else if (node.tagName() == "EffectSelector") {
+                 auto* selector = new WEffectSelector(owner, effects.get()); widget = selector;
+                 selector->setObjectName(name); selector->setup(node, context);
+@@ -1220,7 +1300,7 @@
+     WRx3BeatFx panel(config(), effects.get(), &parent);
+     const auto list = rx3BeatFxManifests(effects->getBackendManager());
+     ASSERT_GT(list.size(), 1);
+-    EXPECT_DOUBLE_EQ(1, ControlObject::get(ConfigKey("[RX3BeatFx]", "controller_api")));
++    EXPECT_DOUBLE_EQ(2, ControlObject::get(ConfigKey("[RX3BeatFx]", "controller_api")));
+     const auto pulse = [](const QString& key, double value) {
+         ControlObject::set(ConfigKey("[RX3BeatFx]", key), value);
+         ControlObject::set(ConfigKey("[RX3BeatFx]", key), 0);
+diff --git a/src/test/rx3display_test.cpp b/src/test/rx3display_test.cpp
+--- a/src/test/rx3display_test.cpp
++++ b/src/test/rx3display_test.cpp
+@@ -2418,7 +2418,12 @@
+         select("STORE SELECTED EFFECT IN BANK 1");EXPECT_EQ(slot->getManifest()->uniqueId(),fx.bankId(0));
+         select("MANUAL BPM:");Rx3BrowserTestAccess::moveTools(browser,8);EXPECT_DOUBLE_EQ(128,fx.effectBpm());
+         Rx3BrowserTestAccess::backTools(browser);
+-        select("CH SELECT:");Rx3BrowserTestAccess::moveTools(browser,-10);
++        select("CH SELECT:");
++        const ConfigKey deckRoute("[RX3BeatFx]", "deck_route");
++        ControlObject::set(deckRoute, 2);
++        ControlObject::set(deckRoute, 0);
++        EXPECT_EQ("CH SELECT: CH 2", list->currentItem()->text());
++        Rx3BrowserTestAccess::moveTools(browser,-10);
+         EXPECT_DOUBLE_EQ(1,ControlObject::get(ConfigKey(WRx3BeatFx::unitGroup(),"group_[Master]_enable")));
+         Rx3BrowserTestAccess::backTools(browser);
+         select("X-PAD:");EXPECT_DOUBLE_EQ(1,ControlObject::get(ConfigKey(WRx3BeatFx::unitGroup(),"enabled")));
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -1,11 +1,41 @@
+ #pragma once
+ 
++#include "control/controlobject.h"
+ #include "effects/backends/effectsbackendmanager.h"
+ #include "effects/backends/effectmanifest.h"
+ #include "effects/effectslot.h"
+ #include "effects/effectparameter.h"
+ #include "effects/effectknobparameterslot.h"
+ #include "effects/rx3beatfxtiming.h"
++
++inline QString rx3BeatFxUnitGroup() {
++    return QStringLiteral("[EffectRack1_EffectUnit1]");
++}
++
++inline ConfigKey rx3BeatFxRouteKey(const QString& channel) {
++    return ConfigKey(rx3BeatFxUnitGroup(), QStringLiteral("group_%1_enable").arg(channel));
++}
++
++inline const QList<QPair<QString, QString>>& rx3BeatFxRoutes() {
++    static const QList<QPair<QString, QString>> routes{
++            {"MASTER", "[Master]"}, {"CH 1", "[Channel1]"}, {"CH 2", "[Channel2]"},
++            {"MIC 1", "[Microphone]"}, {"MIC 2", "[Microphone2]"}, {"AUX", "[Auxiliary1]"}};
++    return routes;
++}
++
++inline QString rx3BeatFxRouteText() {
++    QStringList assignments;
++    for (const auto& [label, group] : rx3BeatFxRoutes()) {
++        const auto key = rx3BeatFxRouteKey(group);
++        if (ControlObject::exists(key) && ControlObject::get(key) > 0) {
++            assignments.append(label);
++        }
++    }
++    if (assignments == QStringList{QStringLiteral("CH 1"), QStringLiteral("CH 2")}) {
++        return QStringLiteral("CH 1 + 2");
++    }
++    return assignments.isEmpty() ? QStringLiteral("NONE") : assignments.join(QStringLiteral(" + "));
++}
+ 
+ inline bool isRx3SweepFx(const QString& id) {
+     return id == QStringLiteral("org.mixxx.effects.enigmajet") ||
+diff --git a/src/widget/wrx3beatfx.h b/src/widget/wrx3beatfx.h
+--- a/src/widget/wrx3beatfx.h
++++ b/src/widget/wrx3beatfx.h
+@@ -31,7 +31,32 @@
+ #include "widget/wlabel.h"
+ #include "widget/rx3displayformat.h"
+ #include "widget/rx3beatfxeffects.h"
++#include "widget/wpushbutton.h"
+ #include "widget/wrx3smartfx.h"
++
++class WRx3BeatFxChannelButton : public WPushButton {
++  public:
++    using WPushButton::WPushButton;
++
++    void setup(const QDomNode& node, const SkinContext& context) override {
++        WPushButton::setup(node, context);
++        for (const auto& route : rx3BeatFxRoutes()) {
++            const auto key = rx3BeatFxRouteKey(route.second);
++            auto* proxy = new ControlProxy(key.group, key.item, this, ControlFlag::NoAssertIfMissing);
++            proxy->connectValueChanged(this, [this] { refreshAssignment(); });
++        }
++        refreshAssignment();
++    }
++
++  private:
++    void refreshAssignment() {
++        const auto assignment = rx3BeatFxRouteText();
++        m_text.fill(assignment);
++        setAccessibleName(assignment);
++        setProperty("routeAssigned", assignment != QStringLiteral("NONE"));
++        restyleAndRepaint();
++    }
++};
+ 
+ // Absolute horizontal position, including touch input, rather than QSlider's
+ // page-step clicks. The engine retains responsibility for effect quantization.
+@@ -315,7 +340,10 @@
+         auto* meta = new ControlProxy("[EffectRack1_EffectUnit1_Effect1]", "meta", this,
+                 ControlFlag::NoAssertIfMissing);
+         meta->connectValueChanged(this, [this] { refresh(); });
+-        ensureControl("controller_api", 1, [](double){});
++        ensureControl("controller_api", 2, [](double){});
++        ensureControl("deck_route", 0, [this](double value) {
++            if (value >= 1 && value <= 3) routeToDecks(qRound(value));
++        });
+         ensureControl("effect_step", 0, [this](double value) {
+             if (!m_effects || !value) return;
+             const auto list = rx3BeatFxManifests(m_effects->getBackendManager());
+@@ -359,7 +387,7 @@
+         releasePad();
+         if (m_slot) ControlObject::set(kRingOutKey, 0);
+     }
+-    static QString unitGroup() { return QStringLiteral("[EffectRack1_EffectUnit1]"); }
++    static QString unitGroup() { return rx3BeatFxUnitGroup(); }
+     static EffectParameterPointer parameterForId(const EffectSlotPointer& slot, const QString& id) {
+         if (!slot) return {};
+         for (const auto& map : {slot->getLoadedParameters(), slot->getHiddenParameters()})
+@@ -488,6 +516,23 @@
+     inline static const ConfigKey kRingOutKey{"[RX3BeatFx]", "ring_out"};
+ 
+     enum class PadActivation { Idle, Momentary, KeepEnabled };
++
++    void routeToDecks(int decks) {
++        if (!m_effects) return;
++        const auto chain = m_effects->getEffectChain(unitGroup());
++        if (!chain) return;
++
++        const auto active = chain->getActiveChannels();
++        const QString deck1 = QStringLiteral("[Channel1]");
++        const QString deck2 = QStringLiteral("[Channel2]");
++        for (const auto& channel : active) {
++            if (channel.name() != deck1 && channel.name() != deck2) {
++                ControlObject::set(rx3BeatFxRouteKey(channel.name()), 0);
++            }
++        }
++        ControlObject::set(rx3BeatFxRouteKey(deck1), (decks & 1) ? 1 : 0);
++        ControlObject::set(rx3BeatFxRouteKey(deck2), (decks & 2) ? 1 : 0);
++    }
+ 
+     void ensureControl(const QString& key, double initial, std::function<void(double)> callback) {
+         const ConfigKey configKey("[RX3BeatFx]", key);
+diff --git a/src/widget/wrx3browser.h b/src/widget/wrx3browser.h
+--- a/src/widget/wrx3browser.h
++++ b/src/widget/wrx3browser.h
+@@ -325,6 +325,13 @@
+         connect(m_sourceSettings,&QPushButton::clicked,this,[this]{openSourceSettings();});
+         sl->addWidget(sourceInfoPanel, 2); m_pages->addWidget(sourcePage);
+         m_tools=new WRx3ToolMenu(m_pages);m_pages->addWidget(m_tools);
++        for (const auto& route : rx3BeatFxRoutes()) {
++            const auto key = rx3BeatFxRouteKey(route.second);
++            auto* proxy = new ControlProxy(key.group, key.item, this, ControlFlag::NoAssertIfMissing);
++            proxy->connectValueChanged(this, [this] {
++                if (m_pages->currentWidget() == m_tools) m_tools->refresh();
++            });
++        }
+         m_utility=new WRx3Utility(m_pages);m_pages->addWidget(m_utility);
+         connect(m_pages,&QStackedWidget::currentChanged,this,[this]{updateHeaderHighlight();});
+         for(auto* button:m_headerButtons) connect(button,&QPushButton::clicked,this,[this]{updateHeaderHighlight();});
+diff --git a/src/widget/wrx3browsertools.h b/src/widget/wrx3browsertools.h
+--- a/src/widget/wrx3browsertools.h
++++ b/src/widget/wrx3browsertools.h
+@@ -301,12 +301,12 @@
+     actions.push_back({[]() -> QString {return QString("MANUAL BPM: %1").arg(ControlObject::get(ConfigKey("[RX3BeatFx]","bpm_manual")),0,'f',1);},{},[](int delta){ControlObject::set(ConfigKey("[RX3BeatFx]","bpm_mode"),1);const auto key=ConfigKey("[RX3BeatFx]","bpm_manual");ControlObject::set(key,qBound(40.0,ControlObject::get(key)+delta,300.0));}});
+     auto tap=std::make_shared<QElapsedTimer>();
+     actions.push_back(toolAction("TAP BPM",[tap]{if(tap->isValid()) {const auto elapsed=tap->elapsed();if(elapsed>=200 && elapsed<=1500) {ControlObject::set(ConfigKey("[RX3BeatFx]","bpm_manual"),60000.0/elapsed);ControlObject::set(ConfigKey("[RX3BeatFx]","bpm_mode"),1);}}tap->restart();}));
+-    const QList<QPair<QString,QString>> routes{{"MASTER","[Master]"},{"DECK 1","[Channel1]"},{"DECK 2","[Channel2]"},{"MIC 1","[Microphone]"},{"MIC 2","[Microphone2]"},{"AUX","[Auxiliary1]"}};
+-    actions.push_back({[routes]() -> QString {QStringList names;for(const auto& route:routes) if(ControlObject::get(ConfigKey(WRx3BeatFx::unitGroup(),"group_"+route.second+"_enable"))>0) names.append(route.first);return "CH SELECT: "+(names.isEmpty()?QString("NONE"):names.join(" + "));},{},[routes,chain](int delta){
+-        int index=-1;for(int i=0;i<routes.size();++i) if(ControlObject::get(ConfigKey(WRx3BeatFx::unitGroup(),"group_"+routes[i].second+"_enable"))>0) {index=i;break;}
++    actions.push_back({[] { return QStringLiteral("CH SELECT: ") + rx3BeatFxRouteText(); }, {}, [chain](int delta){
++        const auto& routes = rx3BeatFxRoutes();
++        int index=-1;for(int i=0;i<routes.size();++i) if(ControlObject::get(rx3BeatFxRouteKey(routes[i].second))>0) {index=i;break;}
+         const int next=qBound(0,index+delta,int(routes.size())-1);
+-        const auto active=chain->getActiveChannels();for(const auto& channel:active) ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(),"group_"+channel.name()+"_enable"),0);
+-        ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(),"group_"+routes[next].second+"_enable"),1);
++        const auto active=chain->getActiveChannels();for(const auto& channel:active) ControlObject::set(rx3BeatFxRouteKey(channel.name()),0);
++        ControlObject::set(rx3BeatFxRouteKey(routes[next].second),1);
+     }});
+     actions.push_back({[panel]() -> QString {auto* fx=panel();return QString("X-PAD: %1 — PRESS TO HOLD / RELEASE").arg(fx?fx->padValueText():QString("UNAVAILABLE"));},{},[panel](int delta){if(auto* fx=panel()) fx->stepPad(delta);},[](bool editing){
+         ControlObject::set(ConfigKey("[RX3BeatFx]","xpad_hold"),editing?1:0);

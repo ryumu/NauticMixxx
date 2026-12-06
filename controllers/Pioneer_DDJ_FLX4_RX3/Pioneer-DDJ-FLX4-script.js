@@ -176,6 +176,10 @@ PioneerDDJFLX4.timers = {};
 // Keep alive timer
 PioneerDDJFLX4.sendKeepAlive = function() {
     PioneerDDJFLX4.connectSmartFx(false);
+    if (PioneerDDJFLX4.pendingDeckRoute && PioneerDDJFLX4.nativeBeatFxRouting()) {
+        PioneerDDJFLX4.beatFxPulse("deck_route", PioneerDDJFLX4.pendingDeckRoute);
+        PioneerDDJFLX4.pendingDeckRoute = 0;
+    }
     if (PioneerDDJFLX4.pendingNativeDepth !== undefined && PioneerDDJFLX4.nativeBeatFx()) {
         engine.softTakeover("[RX3BeatFx]", "amount", false);
         engine.setParameter("[RX3BeatFx]", "amount", PioneerDDJFLX4.pendingNativeDepth);
@@ -248,6 +252,8 @@ PioneerDDJFLX4.init = function() {
     PioneerDDJFLX4.cfxMSB = [undefined, undefined];
     PioneerDDJFLX4.pendingSmartPositions = [undefined, undefined];
     PioneerDDJFLX4.pendingNativeDepth = undefined;
+    PioneerDDJFLX4.reportedBeatFxChannels = [undefined, undefined];
+    PioneerDDJFLX4.pendingDeckRoute = 0;
     PioneerDDJFLX4.shiftButtonDown = [false, false];
     PioneerDDJFLX4.loopAdjustIn = [false, false];
     PioneerDDJFLX4.loopAdjustOut = [false, false];
@@ -575,23 +581,35 @@ PioneerDDJFLX4.beatFxOnOffShiftPressed = function(_channel, _control, value) {
     PioneerDDJFLX4.toggleLight(PioneerDDJFLX4.lights.shiftBeatFx, false);
 };
 
-PioneerDDJFLX4.beatFxChannel1 = function(_channel, control, value, _status, group) {
-    let enableChannel = 0;
-
-    if (value === 0x7f) { enableChannel = 1; }
-
-    // The FLX4 switch has CH1 / CH1+2 / CH2, with no MASTER position.
-    engine.setValue(group, "group_[Master]_enable", 0);
-    engine.setValue(group, "group_[Channel1]_enable", enableChannel);
+PioneerDDJFLX4.nativeBeatFxRouting = function() {
+    return engine.getValue("[RX3BeatFx]", "controller_api") >= 2;
 };
 
-PioneerDDJFLX4.beatFxChannel2 = function(_channel, control, value, _status, group) {
-    let enableChannel = 0;
+PioneerDDJFLX4.reportBeatFxChannel = function(deck, value, group) {
+    const channels = PioneerDDJFLX4.reportedBeatFxChannels;
+    channels[deck - 1] = value === 0x7F ? 1 : 0;
+    const route = channels[0] === undefined || channels[1] === undefined ?
+        0 : channels[0] + 2 * channels[1];
 
-    if (value === 0x7f) { enableChannel = 1; }
+    if (PioneerDDJFLX4.nativeBeatFxRouting()) {
+        // CH1 and CH2 arrive separately. Wait for both initial reports and
+        // ignore an all-off intermediate state while the switch is moving.
+        if (route) PioneerDDJFLX4.beatFxPulse("deck_route", route);
+        PioneerDDJFLX4.pendingDeckRoute = 0;
+        return;
+    }
 
+    PioneerDDJFLX4.pendingDeckRoute = route;
     engine.setValue(group, "group_[Master]_enable", 0);
-    engine.setValue(group, "group_[Channel2]_enable", enableChannel);
+    engine.setValue(group, "group_[Channel" + deck + "]_enable", channels[deck - 1]);
+};
+
+PioneerDDJFLX4.beatFxChannel1 = function(_channel, _control, value, _status, group) {
+    PioneerDDJFLX4.reportBeatFxChannel(1, value, group);
+};
+
+PioneerDDJFLX4.beatFxChannel2 = function(_channel, _control, value, _status, group) {
+    PioneerDDJFLX4.reportBeatFxChannel(2, value, group);
 };
 
 //

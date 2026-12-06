@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show the active channel assignment in Beat FX. Apply the DDJ-FLX4 channel switch to CH 1, CH 2 or both and clear previous assignments on connection.
+
 - Read physical mixer, tempo, Beat FX routing and Vinyl controls from the DDJ-FLX4 at startup and connection. Refresh USB MIDI ports automatically on Linux and retain the selected mapping when reconnecting.
 
 - Keep REVERB active when adjusting its decay on X-PAD while Beat FX is already on.

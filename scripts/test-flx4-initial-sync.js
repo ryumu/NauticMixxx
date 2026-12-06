@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const values = new Map(), pickup = new Map(), queries = [];
+const values = new Map(), pickup = new Map(), queries = [], nativeRoutes = [];
 const key = (g, k) => `${g}:${k}`;
 const engine = {
     getValue(g, k) { return values.get(key(g, k)) || 0; },
@@ -12,6 +12,7 @@ const engine = {
         // Model pickup blocking a value far from the existing software state.
         if (pickup.get(key(g, k)) && Math.abs(this.getValue(g, k) - v) > 0.1) return;
         values.set(key(g, k), v);
+        if (g === '[RX3BeatFx]' && k === 'deck_route' && v) nativeRoutes.push(v);
     },
     setParameter(g, k, v) { this.setValue(g, k, v); },
     softTakeover(g, k, enabled) { pickup.set(key(g, k), enabled); },
@@ -82,11 +83,13 @@ for (const [channel1, channel2] of [[127, 0], [0, 127]]) {
     assert.equal(engine.getValue('[Channel2]', 'rx3_vinyl_mode'), channel2 / 127);
     assert.equal(engine.getValue(unit, 'group_[Channel1]_enable'), channel1 / 127);
     assert.equal(engine.getValue(unit, 'group_[Channel2]_enable'), channel2 / 127);
-    engine.setValue('[RX3BeatFx]', 'controller_api', 1);
+    engine.setValue('[RX3BeatFx]', 'controller_api', 2);
     flx4.sendKeepAlive();
     assert.equal(engine.getValue('[RX3BeatFx]', 'amount'), 73 / 127);
+    assert.equal(nativeRoutes.at(-1), channel1 ? 1 : 2);
     assert.deepEqual(queries.slice(before), [[0xF0, 0, 0x40, 5, 0, 0, 4, 5, 0, 0x50, 2, 0xF7]]);
 }
+assert.deepEqual(nativeRoutes, [1, 2], 'apply each initial route once when the skin becomes ready');
 const {DJCi500: hercules} = load('Hercules_DJControl_Inpulse_500_RX3',
     'midi-components-0.0.js', 'Hercules-DJControl-Inpulse-500-RX3-script.js');
 const master = '[Master]';

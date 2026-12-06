@@ -29,7 +29,7 @@ function setup(native) {
         softTakeoverIgnoreNextValue(...args) { ignoredValues.push(args); },
         beginTimer() { return 1; }, stopTimer() {},
     };
-    engine.setValue('[RX3BeatFx]', 'controller_api', native ? 1 : 0);
+    engine.setValue('[RX3BeatFx]', 'controller_api', Number(native));
     engine.setValue(unit, 'focused_effect', 2);
     engine.setValue(unit, 'enabled', 1);
     for (let i = 1; i <= 3; ++i) {
@@ -47,6 +47,25 @@ function setup(native) {
     const release = fn => m[fn](4, 0, 0, 0x94, unit);
     const lit = () => lights.filter(([s, n]) => s === 0x94 && n === 0x47).at(-1)[2];
     return {m, engine, writes, lights, press, release, lit, takeovers, ignoredValues};
+}
+
+// Native RX3 routing waits for the two initial reports and accepts all three
+// switch positions, even if the old channel is released first.
+for (const order of [[1, 2], [2, 1]]) {
+    const {m: mapping, engine, writes: nativeWrites} = setup(2);
+    const reports = () => nativeWrites.filter(([group, key, value]) =>
+        group === '[RX3BeatFx]' && key === 'deck_route' && value > 0).map(([, , value]) => value);
+    const send = (deck, amount) => mapping['beatFxChannel' + deck](4, 0, amount, 0x94, unit);
+    send(order[0], order[0] === 1 ? 127 : 0);
+    assert.deepEqual(reports(), []);
+    send(order[1], order[1] === 1 ? 127 : 0);
+    assert.deepEqual(reports(), [1]);
+    send(1, 0);
+    assert.deepEqual(reports(), [1], 'no routing change during the all-off switch transition');
+    send(2, 127);
+    send(1, 127);
+    assert.deepEqual(reports(), [1, 2, 3]);
+    assert.equal(engine.getValue(unit, 'enabled'), 1);
 }
 
 const {m, engine: e, writes, press, release, lit, takeovers, ignoredValues} = setup(true);

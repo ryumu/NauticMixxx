@@ -15,7 +15,8 @@
       <Label><ObjectName>RX3BeatFxCaption</ObjectName><Text>CH SELECT</Text></Label>
       <PushButton>
         <ObjectName>RX3FxMaster</ObjectName><Size>0me,38f</Size><NumberStates>2</NumberStates>
-        <State><Number>0</Number><Text>MASTER</Text></State><State><Number>1</Number><Text>MASTER</Text></State>
+        <Rx3BeatFxChannelButton>true</Rx3BeatFxChannelButton><Elide>right</Elide>
+        <State><Number>0</Number><Text>NONE</Text></State><State><Number>1</Number><Text>MASTER</Text></State>
         <Connection><ConfigKey>[EffectRack1_EffectUnit1],group_[Master]_enable</ConfigKey></Connection>
       </PushButton>
       <WidgetGroup><ObjectName>RX3FxReadoutGap</ObjectName><Size>0me,12f</Size></WidgetGroup>
