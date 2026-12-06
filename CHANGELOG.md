@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add LOW CUT ECHO and ROLL to Beat FX, including Bank registration and exact X-PAD beat lengths. LOW CUT ECHO filters the repeats and feedback and rings out after release. ROLL captures and repeats the selected interval while the effect is held.
+
 - Let ECHO repeats and REVERB decay continue after Beat FX OFF and X-PAD release. Stop sending new audio to the effect at release, preserve the dry signal, and keep the existing Bank and controller activation states.
 
 - Prioritize USB deck LOAD over browser waveform, artwork and analysis reads. Cancel stale waveform work while scrolling and bound analysis prefetch to the first 120 rows. Validate the USB export around grouped waveform reads while retaining each ANLZ file's fingerprint checks.
