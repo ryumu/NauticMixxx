@@ -1491,6 +1491,7 @@ DJCi500.init = function() {
     DJCi500.rx3SetGridMode(false);
     // Take care of the status of the crossfader status
     DJCi500.crossfaderEnabled = true;
+    DJCi500.crossfaderPosition = undefined;
     DJCi500.xFaderScratch = false;
 
     // Connect the VUMeters
@@ -1607,22 +1608,30 @@ DJCi500.crossfaderSetCurve = function(channel, control, value, _status, _group) 
         script.crossfaderCurve(127, 0, 127);
         DJCi500.xFaderScratch = true;
         break;
+    default:
+        return;
     }
+    DJCi500.applyCrossfaderPosition();
 };
 
 // Crossfader enable or disable
 DJCi500.crossfaderEnable = function(channel, control, value, _status, _group) {
-    if (value) {
-        DJCi500.crossfaderEnabled = true;
-    } else {
-        DJCi500.crossfaderEnabled = false;
-        engine.setValue("[Master]", "crossfader", 0);    // Set the crossfader in the middle
-    }
+    DJCi500.crossfaderEnabled = value > 0;
+    DJCi500.applyCrossfaderPosition();
 };
 
 // Crossfader function
 DJCi500.crossfader = function(channel, control, value, status, group) {
-    if (DJCi500.crossfaderEnabled) {
+    DJCi500.crossfaderPosition = value;
+    DJCi500.applyCrossfaderPosition();
+};
+
+DJCi500.applyCrossfaderPosition = function() {
+    const group = "[Master]";
+    const value = DJCi500.crossfaderPosition;
+    if (!DJCi500.crossfaderEnabled) {
+        engine.setValue(group, "crossfader", 0);
+    } else if (value !== undefined) {
         // Eventine's crossfader scratch mode
         if (DJCi500.xFaderScratch) {
             let result = 0;

@@ -116,11 +116,15 @@ assert.deepEqual(stock.writes, [['[QuickEffectRack1_[Channel2]]', 'super1', 1234
 
 // Actual app startup: the controller starts before the skin creates Smart CFX.
 const late = setup(false);
+late.knob(0, 2591);
+late.knob(1, 10001);
 late.engine.setValue('[RX3SmartFx]', 'available', 1);
 late.engine.setValue('[RX3SmartFx]', 'enabled', 1);
 late.tick(4);
 assert.equal(late.lit(), 127, 'late API creation must attach LED feedback and catch an already-on screen state');
 assert.equal(late.engine.getValue('[RX3SmartFx]', 'enabled'), 1, 'late attachment must preserve the active effect');
+assert.equal(late.engine.getValue('[RX3SmartFx]', 'knob1'), 2591 / 16383);
+assert.equal(late.engine.getValue('[RX3SmartFx]', 'knob2'), 10001 / 16383);
 late.engine.setValue('[RX3SmartFx]', 'enabled', 0);
 assert.equal(late.lit(), 0, 'screen off must reach the LED after late attachment');
 late.send(0x96, 0x00, 127);

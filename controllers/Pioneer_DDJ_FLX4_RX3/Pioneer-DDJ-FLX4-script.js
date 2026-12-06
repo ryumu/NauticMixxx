@@ -176,11 +176,22 @@ PioneerDDJFLX4.timers = {};
 // Keep alive timer
 PioneerDDJFLX4.sendKeepAlive = function() {
     PioneerDDJFLX4.connectSmartFx(false);
+    if (PioneerDDJFLX4.pendingNativeDepth !== undefined && PioneerDDJFLX4.nativeBeatFx()) {
+        engine.softTakeover("[RX3BeatFx]", "amount", false);
+        engine.setParameter("[RX3BeatFx]", "amount", PioneerDDJFLX4.pendingNativeDepth);
+        PioneerDDJFLX4.pendingNativeDepth = undefined;
+    }
     midi.sendSysexMsg([0xF0, 0x00, 0x40, 0x05, 0x00, 0x00, 0x04, 0x05, 0x00, 0x50, 0x02, 0xf7], 12); // This was reverse engineered with Wireshark
 };
 
+PioneerDDJFLX4.requestControlPositions = function() {
+    // The FLX4's position request (also used by FLXXX3) includes analog
+    // controls, Vinyl mode and the Beat FX channel selector.
+    midi.sendSysexMsg([0xF0, 0x00, 0x40, 0x05, 0x00, 0x00, 0x04, 0x05, 0x00, 0x03, 0x01, 0xF7], 12);
+};
+
 // Jog wheel constants
-PioneerDDJFLX4.vinylMode = true;
+PioneerDDJFLX4.vinylMode = [true, true];
 PioneerDDJFLX4.alpha = 1.0/8;
 PioneerDDJFLX4.beta = PioneerDDJFLX4.alpha/32;
 
@@ -235,6 +246,11 @@ PioneerDDJFLX4.toggleLight = function(midiIn, active) {
 
 PioneerDDJFLX4.init = function() {
     PioneerDDJFLX4.cfxMSB = [undefined, undefined];
+    PioneerDDJFLX4.pendingSmartPositions = [undefined, undefined];
+    PioneerDDJFLX4.pendingNativeDepth = undefined;
+    PioneerDDJFLX4.shiftButtonDown = [false, false];
+    PioneerDDJFLX4.loopAdjustIn = [false, false];
+    PioneerDDJFLX4.loopAdjustOut = [false, false];
     PioneerDDJFLX4.highResMSB = {"[Channel1]": {}, "[Channel2]": {}};
     PioneerDDJFLX4.initialTempoPending = {"[Channel1]": true, "[Channel2]": true};
     PioneerDDJFLX4.initialMixPending = true;
@@ -243,17 +259,13 @@ PioneerDDJFLX4.init = function() {
     PioneerDDJFLX4.smartFxRetryTicks = 0;
     PioneerDDJFLX4.smartFxRetryDelay = 1;
     if (PioneerDDJFLX4.nativeSmartFx()) {
-        engine.setValue("[RX3SmartFx]", "enabled", 0);
         PioneerDDJFLX4.connectSmartFx(true);
     }
     PioneerDDJFLX4.smartFxLight();
     engine.setValue("[EffectRack1_EffectUnit1]", "show_focus", 1);
     if (PioneerDDJFLX4.nativeBeatFx()) {
-        // A newly connected controller starts with Beat FX off, including any
-        // hidden slots restored from an earlier three-slot mapping session.
-        engine.setValue("[EffectRack1_EffectUnit1]", "enabled", 0);
-        engine.setValue("[RX3BeatFx]", "xpad_hold", 0);
-        for (let i = 1; i <= 3; ++i) {
+        // Keep the native panel's active effect and clear unused legacy slots.
+        for (let i = 2; i <= 3; ++i) {
             engine.setValue("[EffectRack1_EffectUnit1_Effect" + i + "]", "enabled", 0);
         }
     }
@@ -309,8 +321,8 @@ PioneerDDJFLX4.init = function() {
 
     PioneerDDJFLX4.keepAliveTimer = engine.beginTimer(200, PioneerDDJFLX4.sendKeepAlive);
 
-    // query the controller for current control positions on startup
-    PioneerDDJFLX4.sendKeepAlive(); // the query seems to double as a keep alive message
+    PioneerDDJFLX4.sendKeepAlive();
+    PioneerDDJFLX4.requestControlPositions();
 };
 
 //
@@ -336,6 +348,10 @@ PioneerDDJFLX4.connectSmartFx = function(force) {
     }
     PioneerDDJFLX4.smartFxConnection = engine.makeConnection(
         "[RX3SmartFx]", "enabled", PioneerDDJFLX4.smartFxLight);
+    PioneerDDJFLX4.pendingSmartPositions.forEach((position, deck) => {
+        if (position !== undefined) engine.setValue("[RX3SmartFx]", "knob" + (deck + 1), position);
+    });
+    PioneerDDJFLX4.pendingSmartPositions.fill(undefined);
     // Read the actual state; late attachment must not switch an active FX off.
     PioneerDDJFLX4.smartFxLight();
 };
@@ -376,6 +392,7 @@ PioneerDDJFLX4.cfxKnobLSB = function(_channel, control, value, _status, group) {
         engine.setValue("[RX3SmartFx]", "knob" + (deck + 1), position);
         return;
     }
+    PioneerDDJFLX4.pendingSmartPositions[deck] = position;
     engine.setParameter(group, "super1", position);
 };
 
@@ -441,16 +458,19 @@ PioneerDDJFLX4.focusedFxGroup = function() {
 };
 
 PioneerDDJFLX4.beatFxLevelDepthRotate = function(_channel, _control, value) {
+    const position = value / 0x7F;
     if (PioneerDDJFLX4.nativeBeatFx()) {
-        engine.setParameter("[RX3BeatFx]", "amount", value / 0x7F);
+        PioneerDDJFLX4.pendingNativeDepth = undefined;
+        engine.setParameter("[RX3BeatFx]", "amount", position);
         return;
     }
     if (PioneerDDJFLX4.shiftButtonDown[0] || PioneerDDJFLX4.shiftButtonDown[1]) {
         engine.softTakeoverIgnoreNextValue("[EffectRack1_EffectUnit1]", "mix");
-        engine.setParameter(PioneerDDJFLX4.focusedFxGroup(), "meta", value / 0x7F);
+        engine.setParameter(PioneerDDJFLX4.focusedFxGroup(), "meta", position);
     } else {
         engine.softTakeoverIgnoreNextValue(PioneerDDJFLX4.focusedFxGroup(), "meta");
-        engine.setParameter("[EffectRack1_EffectUnit1]", "mix", value / 0x7F);
+        PioneerDDJFLX4.pendingNativeDepth = position;
+        engine.setParameter("[EffectRack1_EffectUnit1]", "mix", position);
         if (PioneerDDJFLX4.initialMixPending) {
             PioneerDDJFLX4.initialMixPending = false;
             engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", true);
@@ -762,11 +782,17 @@ PioneerDDJFLX4.jogTouch = function(channel, _control, value) {
         return;
     }
 
-    if (value !== 0 && this.vinylMode) {
+    if (value !== 0 && PioneerDDJFLX4.vinylMode[deckNum - 1]) {
         engine.scratchEnable(deckNum, 720, 33+1/3, this.alpha, this.beta);
     } else {
         engine.scratchDisable(deckNum);
     }
+};
+
+PioneerDDJFLX4.vinylModeReport = function(channel, _control, value, _status, group) {
+    const enabled = value === 0x7F;
+    PioneerDDJFLX4.vinylMode[channel] = enabled;
+    engine.setValue(group, "rx3_vinyl_mode", enabled ? 1 : 0);
 };
 
 //

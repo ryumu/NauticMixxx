@@ -52,8 +52,11 @@ function setup(native) {
 const {m, engine: e, writes, press, release, lit, takeovers, ignoredValues} = setup(true);
 assert.deepEqual(takeovers.filter(([g, k]) => g === '[RX3BeatFx]' && k === 'amount'),
     [['[RX3BeatFx]', 'amount', false]], 'the hardware amount knob must not require pickup');
-assert.equal(e.getValue(unit, 'enabled'), 0, 'connection starts with FX off');
-for (let i = 1; i <= 3; ++i) assert.equal(e.getValue(slot(i), 'enabled'), 0);
+assert.equal(e.getValue(unit, 'enabled'), 1, 'connection preserves the native panel state');
+assert.equal(e.getValue(slot(1), 'enabled'), 1);
+for (let i = 2; i <= 3; ++i) assert.equal(e.getValue(slot(i), 'enabled'), 0);
+assert.equal(lit(), 127);
+press('beatFxOnOffPressed');
 assert.equal(lit(), 0);
 press('beatFxOnOffPressed');
 assert.equal(e.getValue(unit, 'enabled'), 1);

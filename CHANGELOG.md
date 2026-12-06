@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read physical mixer, tempo, Beat FX routing and Vinyl controls from the DDJ-FLX4 at startup and connection. Refresh USB MIDI ports automatically on Linux and retain the selected mapping when reconnecting.
+
 - Keep REVERB active when adjusting its decay on X-PAD while Beat FX is already on.
 
 - Use black backgrounds and high-contrast text in the Beat FX selector and Bank menus.

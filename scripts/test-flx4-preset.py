@@ -22,7 +22,8 @@ assert len(root.findall("./controller/outputs/output")) >= 100
 messages = [(control.findtext("status"), control.findtext("midino")) for control in controls]
 assert not [message for message, count in Counter(messages).items() if count > 1]
 added_messages = {("0x96", "0x68"), ("0x96", "0x7A"),
-                  ("0x96", "0x00"), ("0x96", "0x08")}
+                  ("0x96", "0x00"), ("0x96", "0x08"),
+                  ("0x90", "0x17"), ("0x91", "0x17")}
 original_messages = sorted(set(messages) - added_messages)
 original_signature = sha256(
     "\n".join(f"{status}:{number}" for status, number in original_messages).encode()
@@ -41,6 +42,8 @@ expected = {
     ("0xB4", "0x02"): ("[EffectRack1_EffectUnit1]", "PioneerDDJFLX4.beatFxLevelDepthRotate"),
     ("0x94", "0x10"): ("[EffectRack1_EffectUnit1]", "PioneerDDJFLX4.beatFxChannel1"),
     ("0x95", "0x11"): ("[EffectRack1_EffectUnit1]", "PioneerDDJFLX4.beatFxChannel2"),
+    ("0x90", "0x17"): ("[Channel1]", "PioneerDDJFLX4.vinylModeReport"),
+    ("0x91", "0x17"): ("[Channel2]", "PioneerDDJFLX4.vinylModeReport"),
     ("0x94", "0x47"): ("[EffectRack1_EffectUnit1]", "PioneerDDJFLX4.beatFxOnOffPressed"),
     ("0x95", "0x47"): ("[EffectRack1_EffectUnit1]", "PioneerDDJFLX4.beatFxOnOffPressed"),
     ("0x94", "0x4A"): ("[EffectRack1_EffectUnit1]", "PioneerDDJFLX4.beatFxLeftPressed"),

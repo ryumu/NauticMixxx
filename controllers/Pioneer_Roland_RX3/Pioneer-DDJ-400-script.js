@@ -157,6 +157,10 @@ PioneerDDJ400.toggleLight = function(midiIn, active) {
 //
 
 PioneerDDJ400.init = function() {
+    PioneerDDJ400.highResMSB = {"[Channel1]": {}, "[Channel2]": {}};
+    PioneerDDJ400.initialTempoPending = {"[Channel1]": true, "[Channel2]": true};
+    PioneerDDJ400.initialMixPending = true;
+    PioneerDDJ400.shiftButtonDown = [false, false];
     engine.setValue("[EffectRack1_EffectUnit1]", "show_focus", 1);
 
     engine.makeUnbufferedConnection("[Channel1]", "vu_meter", PioneerDDJ400.vuMeterUpdate);
@@ -165,12 +169,13 @@ PioneerDDJ400.init = function() {
     PioneerDDJ400.toggleLight(PioneerDDJ400.lights.deck1.vuMeter, false);
     PioneerDDJ400.toggleLight(PioneerDDJ400.lights.deck2.vuMeter, false);
 
-    engine.softTakeover("[Channel1]", "rate", true);
-    engine.softTakeover("[Channel2]", "rate", true);
+    // Accept the position response before restoring normal soft takeover.
+    engine.softTakeover("[Channel1]", "rate", false);
+    engine.softTakeover("[Channel2]", "rate", false);
     engine.softTakeover("[EffectRack1_EffectUnit1_Effect1]", "meta", true);
     engine.softTakeover("[EffectRack1_EffectUnit1_Effect2]", "meta", true);
     engine.softTakeover("[EffectRack1_EffectUnit1_Effect3]", "meta", true);
-    engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", true);
+    engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", false);
 
     const samplerCount = 16;
     if (engine.getValue("[App]", "num_samplers") < samplerCount) {
@@ -243,6 +248,10 @@ PioneerDDJ400.beatFxLevelDepthRotate = function(_channel, _control, value) {
     } else {
         engine.softTakeoverIgnoreNextValue(PioneerDDJ400.focusedFxGroup(), "meta");
         engine.setParameter("[EffectRack1_EffectUnit1]", "mix", value / 0x7F);
+        if (PioneerDDJ400.initialMixPending) {
+            PioneerDDJ400.initialMixPending = false;
+            engine.softTakeover("[EffectRack1_EffectUnit1]", "mix", true);
+        }
     }
 };
 
@@ -533,6 +542,7 @@ PioneerDDJ400.tempoSliderMSB = function(channel, control, value, status, group) 
 };
 
 PioneerDDJ400.tempoSliderLSB = function(channel, control, value, status, group) {
+    if (PioneerDDJ400.highResMSB[group].tempoSlider === undefined) return;
     const fullValue = (PioneerDDJ400.highResMSB[group].tempoSlider << 7) + value;
 
     engine.setValue(
@@ -540,6 +550,10 @@ PioneerDDJ400.tempoSliderLSB = function(channel, control, value, status, group) 
         "rate",
         1 - (fullValue / 0x2000)
     );
+    if (PioneerDDJ400.initialTempoPending[group]) {
+        PioneerDDJ400.initialTempoPending[group] = false;
+        engine.softTakeover(group, "rate", true);
+    }
 };
 
 //

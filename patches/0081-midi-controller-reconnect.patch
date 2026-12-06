@@ -1,0 +1,372 @@
+diff --git a/src/controllers/controllermanager.cpp b/src/controllers/controllermanager.cpp
+--- a/src/controllers/controllermanager.cpp
++++ b/src/controllers/controllermanager.cpp
+@@ -113,6 +113,27 @@
+ // kept for backwards compatibility.
+ const QString kSettingsGroup = QLatin1String("[ControllerPreset]");
+ 
++#if defined(__LINUX__) && defined(__PORTMIDI__)
++QList<QByteArray> midiHardwareClients() {
++    QFile clients(QStringLiteral("/proc/asound/seq/clients"));
++    if (!clients.open(QIODevice::ReadOnly)) {
++        return {};
++    }
++
++    // Include the ALSA client number so unplugging and reconnecting the same
++    // model between timer ticks still changes the list.
++    QList<QByteArray> hardware;
++    for (const auto& line : clients.readAll().split('\n')) {
++        if (line.startsWith("Client ") && line.contains(" [Kernel") &&
++                !line.simplified().startsWith("Client 0 :") &&
++                !line.contains("\"Midi Through\"")) {
++            hardware.append(line);
++        }
++    }
++    return hardware;
++}
++#endif
++
+ } // anonymous namespace
+ 
+ QString firstAvailableFilename(QSet<QString>& filenames,
+@@ -157,7 +178,7 @@
+     connect(&m_pollTimer, &QTimer::timeout, this, &ControllerManager::slotPollDevices);
+     m_discoveryTimer.setInterval(3000);
+     connect(&m_discoveryTimer, &QTimer::timeout,
+-            this, &ControllerManager::slotDiscoverFirstController);
++            this, &ControllerManager::slotDiscoverControllers);
+ 
+     m_pThread = new QThread;
+     m_pThread->setObjectName("Controller");
+@@ -211,7 +232,8 @@
+     // Instantiate all enumerators. Enumerators can take a long time to
+     // construct since they interact with host MIDI APIs.
+ #ifdef __PORTMIDI__
+-    m_enumerators.append(new PortMidiEnumerator());
++    m_pPortMidiEnumerator = new PortMidiEnumerator();
++    m_enumerators.append(m_pPortMidiEnumerator);
+ #endif
+ #ifdef __HSS1394__
+     m_enumerators.append(new Hss1394Enumerator(m_pConfig));
+@@ -222,7 +244,6 @@
+ #ifdef __HID__
+     m_enumerators.append(new HidEnumerator());
+ #endif
+-    m_discoveryTimer.start();
+ }
+ 
+ void ControllerManager::slotShutdown() {
+@@ -243,15 +264,69 @@
+     for (ControllerEnumerator* pEnumerator : enumerators) {
+         delete pEnumerator;
+     }
++#ifdef __PORTMIDI__
++    qDeleteAll(m_retiredMidiControllers);
++    m_retiredMidiControllers.clear();
++#endif
+ 
+     // Stop the processor after the enumerators since the engines live in it
+     m_pThread->quit();
+ }
+ 
+-void ControllerManager::slotDiscoverFirstController() {
+-    // Enumerator implementations replace their Controller objects on each
+-    // scan. Rescanning is safe only while there are no active objects that a
+-    // preferences page or MIDI script could still reference.
++void ControllerManager::slotDiscoverControllers() {
++#ifdef __PORTMIDI__
++    if (m_pPortMidiEnumerator) {
++        bool refresh = !m_pPortMidiEnumerator->hasDevices();
++#ifdef __LINUX__
++        const auto hardware = midiHardwareClients();
++        refresh = refresh || hardware != m_midiHardwareClients;
++        m_midiHardwareClients = hardware;
++#endif
++        if (!refresh) {
++            return;
++        }
++
++        const auto retired = m_pPortMidiEnumerator->takeDevices();
++        for (auto* controller : retired) {
++            if (controller->isOpen()) {
++                controller->close();
++            }
++        }
++        m_pPortMidiEnumerator->refreshPorts();
++        const auto connected = m_pPortMidiEnumerator->queryDevices();
++        if (retired.isEmpty() && connected.isEmpty()) {
++            if (getControllers().isEmpty()) {
++                updateControllerList();
++                pollIfAnyControllersOpen();
++            }
++            return;
++        }
++        openConfiguredControllers(connected);
++
++        auto locker = lockMutex(&m_mutex);
++        for (auto* controller : retired) {
++            m_controllers.removeOne(controller);
++        }
++        m_controllers.append(connected);
++        locker.unlock();
++        pollIfAnyControllersOpen();
++
++        // Let the GUI rebuild its preferences pages before freeing devices
++        // those pages may still reference. Close and destruction stay on the
++        // controller thread.
++        m_retiredMidiControllers.append(retired);
++        QMetaObject::invokeMethod(m_pControllerLearningEventFilter, [this, retired] {
++            emit devicesChanged();
++            QMetaObject::invokeMethod(this, [this, retired] {
++                for (auto* controller : retired) {
++                    m_retiredMidiControllers.removeOne(controller);
++                    delete controller;
++                }
++            }, Qt::QueuedConnection);
++        }, Qt::QueuedConnection);
++        return;
++    }
++#endif
+     if (getControllers().isEmpty()) {
+         slotSetUpDevices();
+     }
+@@ -273,6 +348,7 @@
+     for (ControllerEnumerator* pEnumerator : enumerators) {
+         newDeviceList.append(pEnumerator->queryDevices());
+     }
++    openConfiguredControllers(newDeviceList);
+ 
+     locker.relock();
+     if (newDeviceList != m_controllers) {
+@@ -314,11 +390,26 @@
+ void ControllerManager::slotSetUpDevices() {
+     qDebug() << "ControllerManager: Setting up devices";
+ 
++#if defined(__LINUX__) && defined(__PORTMIDI__)
++    m_midiHardwareClients = midiHardwareClients();
++#endif
++#ifdef __PORTMIDI__
++    if (m_pPortMidiEnumerator && !m_pPortMidiEnumerator->hasDevices()) {
++        m_pPortMidiEnumerator->refreshPorts();
++    }
++#endif
+     updateControllerList();
+-    const QList<Controller*> deviceList = getControllerList(false, true);
++    pollIfAnyControllersOpen();
++    m_discoveryTimer.start();
++}
++
++void ControllerManager::openConfiguredControllers(const QList<Controller*>& deviceList) {
+     QStringList mappingPaths(getMappingPaths(m_pConfig));
+ 
+     for (Controller* pController : deviceList) {
++        if (!pController->isInputDevice()) {
++            continue;
++        }
+         QString name = pController->getName();
+ 
+         if (pController->isOpen()) {
+@@ -328,18 +419,25 @@
+         // The filename for this device name.
+         QString deviceName = sanitizeDeviceName(name);
+ 
+-        QString automaticMapping;
+-        const QString rx3Mapping = nauticRx3MappingForDevice(name);
+-        const bool isInpulse500 =
+-                rx3Mapping == QString::fromLatin1(kInpulse500Rx3Mapping);
+-        if (!rx3Mapping.isEmpty()) {
+-            QFileInfo customMapping = findMappingFile(rx3Mapping, mappingPaths);
+-            if (customMapping.exists()) {
+-                automaticMapping = customMapping.absoluteFilePath();
++        const ConfigKey enabledKey("[Controller]", deviceName);
++        const int enabled = m_pConfig->getValue(enabledKey, -1);
++        if (enabled == 0) {
++            continue;
++        }
++        QString mappingFilePath = getConfiguredMappingFileForDevice(deviceName);
++        if (mappingFilePath.isEmpty()) {
++            const QString rx3Mapping = nauticRx3MappingForDevice(name);
++            if (!rx3Mapping.isEmpty()) {
++                mappingFilePath = findMappingFile(rx3Mapping, mappingPaths).absoluteFilePath();
+             }
+-        }
+-        if (automaticMapping.isEmpty() && !isInpulse500) {
++            if (mappingFilePath.isEmpty() && rx3Mapping == QString::fromLatin1(kInpulse500Rx3Mapping)) {
++                qWarning() << "NauticMixxx RX3 mapping for Inpulse 500 is missing";
++                continue;
++            }
+             for (const QString& path : mappingPaths) {
++                if (!mappingFilePath.isEmpty()) {
++                    break;
++                }
+                 const QDir mappingDir(path);
+                 for (const QString& fileName : mappingDir.entryList(
+                              {QStringLiteral("*.midi.xml"),
+@@ -353,30 +451,17 @@
+                                     (fileName.endsWith(QStringLiteral(".midi.xml")) &&
+                                             mappingHasExactMidiId(
+                                                     candidate.absoluteFilePath(), name)))) {
+-                        automaticMapping = candidate.absoluteFilePath();
++                        mappingFilePath = candidate.absoluteFilePath();
+                         break;
+                     }
+                 }
+-                if (!automaticMapping.isEmpty()) {
+-                    break;
+-                }
+             }
+-        }
+-        if (!automaticMapping.isEmpty()) {
+-            m_pConfig->setValue(ConfigKey(kSettingsGroup, deviceName), automaticMapping);
+-            m_pConfig->setValue(ConfigKey("[Controller]", deviceName), 1);
+-        } else if (isInpulse500) {
+-            qWarning() << "NauticMixxx RX3 mapping for Inpulse 500 is missing";
+-            continue;
+-        }
+-
+-        // Check if device is enabled
+-        if (!m_pConfig->getValue(ConfigKey("[Controller]", deviceName), 0)) {
+-            continue;
+-        }
+-
+-        // Check if device has a configured mapping
+-        QString mappingFilePath = getConfiguredMappingFileForDevice(deviceName);
++            if (!mappingFilePath.isEmpty()) {
++                m_pConfig->setValue(ConfigKey(kSettingsGroup, deviceName), mappingFilePath);
++                m_pConfig->setValue(enabledKey, 1);
++            }
++        }
++
+         if (mappingFilePath.isEmpty()) {
+             continue;
+         }
+@@ -415,8 +500,6 @@
+             continue;
+         }
+     }
+-
+-    pollIfAnyControllersOpen();
+ }
+ 
+ void ControllerManager::pollIfAnyControllersOpen() {
+@@ -527,8 +610,8 @@
+ void ControllerManager::slotApplyMapping(Controller* pController,
+         std::shared_ptr<LegacyControllerMapping> pMapping,
+         bool bEnabled) {
+-    VERIFY_OR_DEBUG_ASSERT(pController) {
+-        qWarning() << "slotApplyMapping got invalid controller!";
++    if (!pController || !getControllers().contains(pController)) {
++        emit mappingApplied(false);
+         return;
+     }
+ 
+diff --git a/src/controllers/controllermanager.h b/src/controllers/controllermanager.h
+--- a/src/controllers/controllermanager.h
++++ b/src/controllers/controllermanager.h
+@@ -15,6 +15,7 @@
+ class MappingInfoEnumerator;
+ class LegacyControllerMapping;
+ class ControllerEnumerator;
++class PortMidiEnumerator;
+ 
+ /// Function to sort controllers by name
+ bool controllerCompare(Controller *a, Controller *b);
+@@ -66,13 +67,14 @@
+     /// only runs on start-up but maybe should instead be signaled by the
+     /// preferences dialog on apply, and only open/close changed devices
+     void slotSetUpDevices();
+-    void slotDiscoverFirstController();
++    void slotDiscoverControllers();
+     void slotShutdown();
+     /// Calls poll() on all devices that have isPolling() true.
+     void slotPollDevices();
+ 
+   private:
+     void updateControllerList();
++    void openConfiguredControllers(const QList<Controller*>& controllers);
+     void startPolling();
+     void stopPolling();
+     void pollIfAnyControllersOpen();
+@@ -91,4 +93,11 @@
+     QSharedPointer<MappingInfoEnumerator> m_pMainThreadSystemMappingEnumerator;
+     bool m_skipPoll;
+     const DeviceDiscovery m_deviceDiscovery;
++#ifdef __PORTMIDI__
++    PortMidiEnumerator* m_pPortMidiEnumerator = nullptr;
++    QList<Controller*> m_retiredMidiControllers;
++#ifdef __LINUX__
++    QList<QByteArray> m_midiHardwareClients;
++#endif
++#endif
+ };
+diff --git a/src/controllers/dlgprefcontrollers.cpp b/src/controllers/dlgprefcontrollers.cpp
+--- a/src/controllers/dlgprefcontrollers.cpp
++++ b/src/controllers/dlgprefcontrollers.cpp
+@@ -195,7 +195,7 @@
+ 
+         m_controllerConnections.append(connect(pController,
+                 &Controller::openChanged,
+-                this,
++                pControllerDlg.get(),
+                 [this, pDlg = pControllerDlg.get()](bool bOpen) {
+                     slotHighlightDevice(pDlg, bOpen);
+                 }));
+diff --git a/src/controllers/midi/portmidicontroller.cpp b/src/controllers/midi/portmidicontroller.cpp
+--- a/src/controllers/midi/portmidicontroller.cpp
++++ b/src/controllers/midi/portmidicontroller.cpp
+@@ -75,6 +75,9 @@
+         PmError err = m_pOutputDevice->openOutput();
+         if (err != pmNoError) {
+             qCWarning(m_logBase) << "PortMidi error:" << Pm_GetErrorText(err);
++            if (m_pInputDevice && m_pInputDevice->isOpen()) {
++                m_pInputDevice->close();
++            }
+             return -2;
+         }
+     }
+diff --git a/src/controllers/midi/portmidienumerator.cpp b/src/controllers/midi/portmidienumerator.cpp
+--- a/src/controllers/midi/portmidienumerator.cpp
++++ b/src/controllers/midi/portmidienumerator.cpp
+@@ -3,6 +3,7 @@
+ #include <portmidi.h>
+ 
+ #include <QRegularExpression>
++#include <utility>
+ 
+ #include "controllers/midi/portmidicontroller.h"
+ #include "moc_portmidienumerator.cpp"
+@@ -120,6 +121,21 @@
+     }
+ }
+ 
++QList<Controller*> PortMidiEnumerator::takeDevices() {
++    return std::exchange(m_devices, {});
++}
++
++void PortMidiEnumerator::refreshPorts() {
++    // PortMidi caches the OS's port list until it is reinitialized. Its old
++    // streams must be closed before this, even if a USB port has disappeared.
++    DEBUG_ASSERT(m_devices.isEmpty());
++    Pm_Terminate();
++    const auto error = Pm_Initialize();
++    if (error != pmNoError) {
++        qWarning() << "PortMidi error:" << Pm_GetErrorText(error);
++    }
++}
++
+ bool shouldLinkInputToOutput(const QString& input_name,
+         const QString& output_name) {
+     // Early exit.
+diff --git a/src/controllers/midi/portmidienumerator.h b/src/controllers/midi/portmidienumerator.h
+--- a/src/controllers/midi/portmidienumerator.h
++++ b/src/controllers/midi/portmidienumerator.h
+@@ -10,6 +10,9 @@
+     ~PortMidiEnumerator() override;
+ 
+     QList<Controller*> queryDevices() override;
++    bool hasDevices() const { return !m_devices.isEmpty(); }
++    QList<Controller*> takeDevices();
++    void refreshPorts();
+ 
+   private:
+     QList<Controller*> m_devices;

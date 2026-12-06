@@ -14,6 +14,22 @@
         </scriptfiles>
         <controls>
             <control>
+                <group>[Channel1]</group>
+                <key>PioneerDDJFLX4.vinylModeReport</key>
+                <description>VINYL MODE - deck 1 state report</description>
+                <status>0x90</status>
+                <midino>0x17</midino>
+                <options><script-binding /></options>
+            </control>
+            <control>
+                <group>[Channel2]</group>
+                <key>PioneerDDJFLX4.vinylModeReport</key>
+                <description>VINYL MODE - deck 2 state report</description>
+                <status>0x91</status>
+                <midino>0x17</midino>
+                <options><script-binding /></options>
+            </control>
+            <control>
                 <description>SHIFT + LOAD 1: open SOURCE</description>
                 <group>[Library]</group>
                 <key>NauticFLX4Browser.source</key>
