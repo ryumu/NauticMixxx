@@ -1,0 +1,320 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -840,6 +840,7 @@
+   src/effects/backends/builtin/stretcheffect.cpp
+   src/effects/backends/builtin/sweepflangereffect.cpp
+   src/effects/backends/builtin/threebandbiquadeqeffect.cpp
++  src/effects/backends/builtin/transeffect.cpp
+   src/effects/backends/builtin/tremoloeffect.cpp
+   src/effects/backends/builtin/whitenoiseeffect.cpp
+   src/effects/backends/effectmanifest.cpp
+diff --git a/src/effects/backends/builtin/builtinbackend.cpp b/src/effects/backends/builtin/builtinbackend.cpp
+--- a/src/effects/backends/builtin/builtinbackend.cpp
++++ b/src/effects/backends/builtin/builtinbackend.cpp
+@@ -30,6 +30,7 @@
+ #endif
+ #include "effects/backends/builtin/stretcheffect.h"
+ #include "effects/backends/builtin/sweepflangereffect.h"
++#include "effects/backends/builtin/transeffect.h"
+ #include "effects/backends/builtin/tremoloeffect.h"
+ #include "effects/backends/builtin/whitenoiseeffect.h"
+ 
+@@ -67,6 +68,7 @@
+ #endif
+     registerEffect<PhaserEffect>();
+     registerEffect<MetronomeEffect>();
++    registerEffect<TransEffect>();
+     registerEffect<TremoloEffect>();
+ #ifdef __RUBBERBAND__
+     registerEffect<PitchShiftEffect>();
+diff --git a/src/effects/backends/builtin/transeffect.cpp b/src/effects/backends/builtin/transeffect.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/effects/backends/builtin/transeffect.cpp
+@@ -0,0 +1,113 @@
++#include "effects/backends/builtin/transeffect.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include "effects/backends/effectmanifest.h"
++#include "engine/effects/engineeffectparameter.h"
++#include "util/rampingvalue.h"
++
++QString TransEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.trans");
++}
++
++EffectManifestPointer TransEffect::getManifest() {
++    auto manifest = EffectManifestPointer(new EffectManifest());
++    manifest->setId(getId());
++    manifest->setName(QObject::tr("Trans"));
++    manifest->setShortName(QObject::tr("Trans"));
++    manifest->setAuthor("NauticMixxx (based on FLXXX3)");
++    manifest->setVersion("1.0");
++    manifest->setDescription(QObject::tr("Rhythmically cuts the audio with a tempo-based gate."));
++    manifest->setAddDryToWet(true);
++    manifest->setEffectRampsFromDry(true);
++    manifest->setMetaknobDefault(1.0);
++
++    auto beats = manifest->addParameter();
++    beats->setId("beats");
++    beats->setName(QObject::tr("Time"));
++    beats->setShortName(QObject::tr("Time"));
++    beats->setDescription(QObject::tr(
++            "Time between cuts in beats, or seconds when tempo is unavailable."));
++    beats->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
++    beats->setUnitsHint(EffectManifestParameter::UnitsHint::Beats);
++    beats->setRange(1.0 / 16, 1.0, 4.0);
++
++    auto depth = manifest->addParameter();
++    depth->setId("depth");
++    depth->setName(QObject::tr("Depth"));
++    depth->setShortName(QObject::tr("Depth"));
++    depth->setDescription(QObject::tr("How much the sound is cut when the gate is closed."));
++    depth->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
++    depth->setDefaultLinkType(EffectManifestParameter::LinkType::Linked);
++    depth->setRange(0.0, 1.0, 1.0);
++
++    auto gate = manifest->addParameter();
++    gate->setId("gate");
++    gate->setName(QObject::tr("Gate"));
++    gate->setShortName(QObject::tr("Gate"));
++    gate->setDescription(QObject::tr("Fraction of the cycle for which the gate is open."));
++    gate->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
++    gate->setRange(0.1, 0.5, 0.9);
++    return manifest;
++}
++
++void TransEffect::loadEngineEffectParameters(
++        const QMap<QString, EngineEffectParameterPointer>& parameters) {
++    m_pBeats = parameters.value(QStringLiteral("beats"));
++    m_pDepth = parameters.value(QStringLiteral("depth"));
++    m_pGate = parameters.value(QStringLiteral("gate"));
++}
++
++void TransEffect::processChannel(TransGroupState* pState,
++        const CSAMPLE* pInput,
++        CSAMPLE* pOutput,
++        const mixxx::EngineParameters& engineParameters,
++        EffectEnableState enableState,
++        const GroupFeatureState& groupFeatures) {
++    if (enableState == EffectEnableState::Enabling) {
++        pState->phase = 0;
++        pState->gateAttenuation = 0;
++        pState->previousDepth = 0;
++    }
++    const double sampleRate = engineParameters.sampleRate();
++    const double beatSeconds = groupFeatures.beat_length ? groupFeatures.beat_length->seconds : 1.0;
++    const double seconds = std::isfinite(beatSeconds) && beatSeconds > 0 ? beatSeconds : 1.0;
++    const double periodFrames = std::max(1.0, m_pBeats->value() * seconds * sampleRate);
++    const double phaseStep = 1.0 / periodFrames;
++    const double openFraction = m_pGate->value();
++    // Smooth each edge without using up the open or closed part of a short cycle.
++    const double edgeFrames = std::max(1.0, std::min(sampleRate * 0.002,
++            0.5 * periodFrames * std::min(openFraction, 1.0 - openFraction)));
++    const auto edgeStep = static_cast<CSAMPLE_GAIN>(1.0 / edgeFrames);
++    const auto depthTarget = enableState == EffectEnableState::Disabling
++            ? 0.0f
++            : static_cast<CSAMPLE_GAIN>(m_pDepth->value());
++    const auto frames = engineParameters.framesPerBuffer();
++    const auto channels = engineParameters.channelCount();
++    const RampingValue<CSAMPLE_GAIN> depth(pState->previousDepth, depthTarget, frames);
++    double phase = pState->phase;
++    CSAMPLE_GAIN gateAttenuation = pState->gateAttenuation;
++
++    for (SINT frame = 0; frame < frames; ++frame) {
++        const CSAMPLE_GAIN gateTarget = phase < openFraction ? 0.0f : 1.0f;
++        gateAttenuation += std::clamp(gateTarget - gateAttenuation, -edgeStep, edgeStep);
++        // The chain adds back dry. Feed it only the reduction so LEVEL/DEPTH
++        // controls how much of the audio is cut in either chain mix mode.
++        const CSAMPLE_GAIN reduction = -gateAttenuation * depth.getNth(frame + 1);
++        for (SINT channel = 0; channel < channels; ++channel) {
++            const SINT index = frame * channels + channel;
++            pOutput[index] = pInput[index] * reduction;
++        }
++
++        // Changing the beat length changes the rate while keeping the gate's phase.
++        phase += phaseStep;
++        if (phase >= 1.0) {
++            phase -= 1.0;
++        }
++    }
++
++    pState->phase = phase;
++    pState->gateAttenuation = gateAttenuation;
++    pState->previousDepth = depthTarget;
++}
+diff --git a/src/effects/backends/builtin/transeffect.h b/src/effects/backends/builtin/transeffect.h
+new file mode 100644
+--- /dev/null
++++ b/src/effects/backends/builtin/transeffect.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include "effects/backends/effectprocessor.h"
++
++class TransGroupState : public EffectState {
++  public:
++    using EffectState::EffectState;
++
++    double phase = 0;
++    CSAMPLE_GAIN gateAttenuation = 0;
++    CSAMPLE_GAIN previousDepth = 0;
++};
++
++class TransEffect final : public EffectProcessorImpl<TransGroupState> {
++  public:
++    static QString getId();
++    static EffectManifestPointer getManifest();
++
++    void loadEngineEffectParameters(
++            const QMap<QString, EngineEffectParameterPointer>& parameters) override;
++    void processChannel(TransGroupState* pState,
++            const CSAMPLE* pInput,
++            CSAMPLE* pOutput,
++            const mixxx::EngineParameters& engineParameters,
++            EffectEnableState enableState,
++            const GroupFeatureState& groupFeatures) override;
++
++  private:
++    EngineEffectParameterPointer m_pBeats;
++    EngineEffectParameterPointer m_pDepth;
++    EngineEffectParameterPointer m_pGate;
++};
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -11,6 +11,7 @@
+ #include "effects/backends/builtin/flangereffect.h"
+ #include "effects/backends/builtin/stretcheffect.h"
+ #include "effects/backends/builtin/sweepflangereffect.h"
++#include "effects/backends/builtin/transeffect.h"
+ #include "effects/backends/builtin/tremoloeffect.h"
+ #include "engine/effects/engineeffectparameter.h"
+ #include "engine/effects/engineeffectsmanager.h"
+@@ -829,7 +830,7 @@
+         QCoreApplication::processEvents();
+         auto* menu = panel.findChild<QMenu*>("RX3BankEffectMenu");
+         ASSERT_TRUE(menu); ASSERT_TRUE(menu->isVisible());
+-        EXPECT_EQ(19, menu->actions().size());
++        EXPECT_EQ(20, menu->actions().size());
+         for (auto* action : menu->actions()) {
+             const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(action->data().toString());
+             ASSERT_TRUE(manifest);
+@@ -867,8 +868,8 @@
+     SkinContext context(config(), QString()); QDomDocument node;
+     ASSERT_TRUE(node.setContent(QStringLiteral("<EffectSelector><EffectUnit>1</EffectUnit><Effect>1</Effect></EffectSelector>")));
+     rx3.setup(node.documentElement(), context); generic.setup(node.documentElement(), context);
+-    EXPECT_EQ(20, rx3.count()); // Nineteen processors plus the no-effect item.
+-    for (const auto& id : {DelayEffect::getId(), PingPongEffect::getId(),
++    EXPECT_EQ(21, rx3.count()); // Twenty processors plus the no-effect item.
++    for (const auto& id : {DelayEffect::getId(), PingPongEffect::getId(), TransEffect::getId(),
+                  LowCutEchoEffect::getId(), RollEffect::getId(), SlipRollEffect::getId(),
+                  SpiralEffect::getId(), HelixEffect::getId(), StretchEffect::getId(),
+                  EnigmaJetEffect::getId(), MobiusSawEffect::getId(), MobiusTriangleEffect::getId()}) {
+@@ -1042,6 +1043,91 @@
+         double before=0;for(int i=0;i<2*(impulse+delay);++i) before+=std::abs(audio[i]);
+         EXPECT_LT(before,0.001);
+     }
++}
++
++TEST_F(Rx3BeatFxTest, TransBankAndXPadCutAudioAtTheSelectedPeriod) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    ASSERT_NO_FATAL_FAILURE(choose(panel, 0, TransEffect::getId()));
++    ASSERT_NO_FATAL_FAILURE(choose(panel, 1, TremoloEffect::getId()));
++    const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(TransEffect::getId());
++    ASSERT_TRUE(manifest);
++    ASSERT_EQ(manifest->uniqueId(), panel.bankId(0));
++    ASSERT_EQ(TremoloEffect::getId(), slot->id());
++    QTest::mouseClick(bank(panel, 0), Qt::LeftButton);
++    ASSERT_EQ(1, enabled());
++    ASSERT_EQ(TransEffect::getId(), slot->id());
++    ASSERT_EQ(QStringLiteral("beats"), panel.parameterId());
++    ASSERT_DOUBLE_EQ(0.5, rx3FxParameter(slot, "gate")->getValue());
++    ASSERT_DOUBLE_EQ(1.0, rx3FxParameter(slot, "depth")->getValue());
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    panel.setAmount(1);
++    panel.setActive(false);
++
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    const QPoint sixteenthBeat(pad->width() / 16, pad->height() / 2);
++    const QPoint threeQuarterBeat(pad->width() * 9 / 16, pad->height() / 2);
++    constexpr CSAMPLE left = 0.25f;
++    constexpr CSAMPLE right = -0.125f;
++    const auto input = [](int) { return std::array<CSAMPLE, 2>{left, right}; };
++    const auto checkGate = [&](int period) {
++        const auto audio = renderStereoBeatFx(5 * period, input);
++        const auto frames = static_cast<int>(audio.size() / 2);
++        int lastCut = -1;
++        int cuts = 0;
++        CSAMPLE maxStep = 0;
++        for (int frame = 1; frame < frames; ++frame) {
++            const auto previous = audio[2 * (frame - 1)];
++            const auto current = audio[2 * frame];
++            maxStep = std::max(maxStep, std::abs(current - previous));
++            if (previous <= 0.5f * left || current > 0.5f * left) {
++                continue;
++            }
++            if (lastCut >= 0) {
++                EXPECT_NEAR(frame - lastCut, period, 1);
++            }
++            lastCut = frame;
++            ++cuts;
++            const int muted = frame + period / 4;
++            const int open = frame + 3 * period / 4;
++            if (open < frames) {
++                EXPECT_FLOAT_EQ(0.0f, audio[2 * muted]);
++                EXPECT_FLOAT_EQ(0.0f, audio[2 * muted + 1]);
++                EXPECT_FLOAT_EQ(left, audio[2 * open]);
++                EXPECT_FLOAT_EQ(right, audio[2 * open + 1]);
++            }
++        }
++        EXPECT_GE(cuts, 4);
++        EXPECT_LT(maxStep, 0.012f * left);
++    };
++
++    QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier, sixteenthBeat);
++    ASSERT_EQ(1, enabled());
++    ASSERT_DOUBLE_EQ(1.0 / 16, rx3FxParameter(slot, "beats")->getValue());
++    checkGate(1500); // 31.25 ms at 120 BPM and 48 kHz.
++
++    QMouseEvent move(QEvent::MouseMove, QPointF(threeQuarterBeat),
++            pad->mapToGlobal(threeQuarterBeat), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
++    QCoreApplication::sendEvent(pad, &move);
++    ASSERT_EQ(1, enabled());
++    ASSERT_DOUBLE_EQ(0.75, rx3FxParameter(slot, "beats")->getValue());
++    checkGate(18000); // 375 ms.
++
++    panel.setAmount(0.5);
++    const auto partial = renderBeatFx(2 * 18000, [](int) { return left; });
++    const auto [quiet, loud] = std::minmax_element(partial.begin() + 512, partial.end());
++    EXPECT_FLOAT_EQ(0.5f * left, *quiet);
++    EXPECT_FLOAT_EQ(left, *loud);
++
++    QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, threeQuarterBeat);
++    ASSERT_EQ(0, enabled());
++    const auto dry = renderStereoBeatFx(512, input);
++    EXPECT_FLOAT_EQ(left, dry[dry.size() - 2]);
++    EXPECT_FLOAT_EQ(right, dry.back());
++    EXPECT_EQ(manifest->uniqueId(), panel.bankId(0));
+ }
+ 
+ TEST_F(Rx3BeatFxTest, RenderedTremoloModulatesAtExactSixteenthAndThreeQuarterPeriods) {
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -24,7 +24,7 @@
+             "org.mixxx.effects.spiral", "org.mixxx.effects.helix", "org.mixxx.effects.stretch",
+             "org.mixxx.effects.flanger", "org.mixxx.effects.phaser",
+             "org.mixxx.effects.filter", "org.mixxx.effects.pitchshift",
+-            "org.mixxx.effects.tremolo", "org.mixxx.effects.glitch"};
++            "org.mixxx.effects.trans", "org.mixxx.effects.tremolo", "org.mixxx.effects.glitch"};
+     return ids.contains(manifest->id()) || isRx3SweepFx(manifest->id());
+ }
+ 
