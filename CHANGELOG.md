@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add DELAY and PING PONG to Beat FX and Bank with exact X-PAD repeat intervals. DELAY has one stereo repeat by default, and PING PONG alternates repeats between left and right.
+
 - Add STRETCH to Beat FX and Bank. X-PAD sets the captured interval and the time it takes for the repeated audio to slow down and fall in pitch.
 
 - Add ENIGMA JET, MOBIUS SAW and MOBIUS TRIANGLE to Beat FX and Bank. X-PAD sets the full sweep cycle, and the BEAT buttons extend it to 64 beats.

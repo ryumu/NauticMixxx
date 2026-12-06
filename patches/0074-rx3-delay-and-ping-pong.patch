@@ -1,0 +1,389 @@
+diff --git a/src/effects/backends/builtin/builtinbackend.cpp b/src/effects/backends/builtin/builtinbackend.cpp
+--- a/src/effects/backends/builtin/builtinbackend.cpp
++++ b/src/effects/backends/builtin/builtinbackend.cpp
+@@ -56,7 +56,9 @@
+     registerEffect<EnigmaJetEffect>();
+     registerEffect<MobiusSawEffect>();
+     registerEffect<MobiusTriangleEffect>();
++    registerEffect<DelayEffect>();
+     registerEffect<EchoEffect>();
++    registerEffect<PingPongEffect>();
+     registerEffect<LowCutEchoEffect>();
+     registerEffect<SpiralEffect>();
+     registerEffect<AutoPanEffect>();
+diff --git a/src/effects/backends/builtin/echoeffect.cpp b/src/effects/backends/builtin/echoeffect.cpp
+--- a/src/effects/backends/builtin/echoeffect.cpp
++++ b/src/effects/backends/builtin/echoeffect.cpp
+@@ -39,21 +39,13 @@
+             std::lerp(state.delay_buf[newer + 1], state.delay_buf[older + 1], fraction)};
+ }
+ 
+-} // anonymous namespace
+-
+-// static
+-QString EchoEffect::getId() {
+-    return "org.mixxx.effects.echo";
+-}
+-
+-// static
+-EffectManifestPointer EchoEffect::getManifest() {
++EffectManifestPointer makeEchoManifest(double feedbackDefault, double pingPongDefault) {
+     EffectManifestPointer pManifest(new EffectManifest());
+ 
+     pManifest->setAddDryToWet(true);
+     pManifest->setEffectRampsFromDry(true);
+ 
+-    pManifest->setId(getId());
++    pManifest->setId(EchoEffect::getId());
+     pManifest->setName(QObject::tr("Echo"));
+     pManifest->setShortName(QObject::tr("Echo"));
+     pManifest->setAuthor("The Mixxx Team");
+@@ -81,7 +73,7 @@
+             "Amount the echo fades each time it loops"));
+     feedback->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
+     feedback->setUnitsHint(EffectManifestParameter::UnitsHint::Unknown);
+-    feedback->setRange(0.00, db2ratio(-3.0), 1.00);
++    feedback->setRange(0.0, feedbackDefault, 1.0);
+ 
+     EffectManifestParameterPointer pingpong = pManifest->addParameter();
+     pingpong->setId("pingpong_amount");
+@@ -92,7 +84,7 @@
+                         "and right sides of the stereo field"));
+     pingpong->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
+     pingpong->setUnitsHint(EffectManifestParameter::UnitsHint::Unknown);
+-    pingpong->setRange(0.0, 0.0, 1.0);
++    pingpong->setRange(0.0, pingPongDefault, 1.0);
+ 
+     EffectManifestParameterPointer send = pManifest->addParameter();
+     send->setId("send_amount");
+@@ -128,6 +120,42 @@
+ 
+     rx3::addExactBeatTiming(pManifest);
+     return pManifest;
++}
++
++} // anonymous namespace
++
++QString EchoEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.echo");
++}
++
++EffectManifestPointer EchoEffect::getManifest() {
++    return makeEchoManifest(db2ratio(-3.0), 0.0);
++}
++
++QString DelayEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.delay");
++}
++
++EffectManifestPointer DelayEffect::getManifest() {
++    auto manifest = makeEchoManifest(0.0, 0.0);
++    manifest->setId(getId());
++    manifest->setName(QObject::tr("Delay"));
++    manifest->setShortName(QObject::tr("Delay"));
++    manifest->setDescription(QObject::tr("Repeats the input once with feedback at its default setting."));
++    return manifest;
++}
++
++QString PingPongEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.pingpong");
++}
++
++EffectManifestPointer PingPongEffect::getManifest() {
++    auto manifest = makeEchoManifest(db2ratio(-3.0), 1.0);
++    manifest->setId(getId());
++    manifest->setName(QObject::tr("Ping Pong"));
++    manifest->setShortName(QObject::tr("Ping Pong"));
++    manifest->setDescription(QObject::tr("Alternates successive repeats between left and right."));
++    return manifest;
+ }
+ 
+ QString LowCutEchoEffect::getId() {
+@@ -206,6 +234,7 @@
+     const auto send_current = static_cast<CSAMPLE_GAIN>(m_pSendParameter->value());
+     const auto feedback_current = static_cast<CSAMPLE_GAIN>(m_pFeedbackParameter->value());
+     const auto pingpong_frac = static_cast<CSAMPLE_GAIN>(m_pPingPongParameter->value());
++    const bool crossFeedback = m_stereoRouting == StereoRouting::CrossFeedback;
+     const auto sampleRate = engineParameters.sampleRate().value();
+     const auto ringSamples = std::min(pGroupState->delay_buf.size(),
+             static_cast<SINT>(EchoGroupState::kMaxDelaySeconds *
+@@ -342,17 +371,21 @@
+             if (pGroupState->pitchPhase >= 1.0) pGroupState->pitchPhase -= 1.0;
+         }
+ 
+-        // Actual delays distort and saturate, so clamp the buffer here.
+-        pGroupState->delay_buf[pGroupState->write_position] = SampleUtil::clampSample(
+-                pInput[i] * send_ramped +
+-                feedbackSample[0] * feedback_ramped);
+-        pGroupState->delay_buf[pGroupState->write_position + 1] = SampleUtil::clampSample(
+-                pInput[i + 1] * send_ramped +
+-                feedbackSample[1] * feedback_ramped);
+-
+-        // Pingpong the output.  If the pingpong value is zero, all of the
+-        // math below should result in a simple copy of delay buf to pOutput.
+-        if (pGroupState->ping_pong < delay_samples / 2) {
++        CSAMPLE inputLeft = pInput[i];
++        CSAMPLE inputRight = pInput[i + 1];
++        if (crossFeedback) {
++            // At full width send a mono copy into the left delay. Swap the
++            // feedback channels so each repeat changes sides, even for a
++            // centered source or a delay change during playback.
++            const CSAMPLE mono = (inputLeft + inputRight) * 0.5f;
++            inputLeft = std::lerp(inputLeft, mono, pingpong_frac);
++            inputRight *= 1.0f - pingpong_frac;
++            feedbackSample = {std::lerp(feedbackSample[0], feedbackSample[1], pingpong_frac),
++                    std::lerp(feedbackSample[1], feedbackSample[0], pingpong_frac)};
++            pOutput[i] = bufferedSampleLeft;
++            pOutput[i + 1] = bufferedSampleRight;
++        } else if (pGroupState->ping_pong < delay_samples / 2) {
++            // Preserve the legacy Echo output pan.
+             // Left sample plus a fraction of the right sample, normalized
+             // by 1 + fraction.
+             pOutput[i] =
+@@ -370,6 +403,12 @@
+                     (1 + pingpong_frac);
+         }
+ 
++        // Actual delays distort and saturate, so clamp the buffer here.
++        pGroupState->delay_buf[pGroupState->write_position] = SampleUtil::clampSample(
++                inputLeft * send_ramped + feedbackSample[0] * feedback_ramped);
++        pGroupState->delay_buf[pGroupState->write_position + 1] = SampleUtil::clampSample(
++                inputRight * send_ramped + feedbackSample[1] * feedback_ramped);
++
+         incrementRing(&pGroupState->write_position,
+                 engineParameters.channelCount(),
+                 ringSamples);
+diff --git a/src/effects/backends/builtin/echoeffect.h b/src/effects/backends/builtin/echoeffect.h
+--- a/src/effects/backends/builtin/echoeffect.h
++++ b/src/effects/backends/builtin/echoeffect.h
+@@ -75,6 +75,12 @@
+             const EffectEnableState enableState,
+             const GroupFeatureState& groupFeatures) override;
+ 
++  protected:
++    enum class StereoRouting { OutputPan, CrossFeedback };
++    explicit EchoEffect(StereoRouting routing)
++            : m_stereoRouting(routing) {
++    }
++
+   private:
+     QString debugString() const {
+         return getId();
+@@ -89,8 +95,24 @@
+     EngineEffectParameterPointer m_pExactTimeParameter;
+     EngineEffectParameterPointer m_pLowCutFrequency;
+     EngineEffectParameterPointer m_pPitch;
++    const StereoRouting m_stereoRouting = StereoRouting::OutputPan;
+ 
+     DISALLOW_COPY_AND_ASSIGN(EchoEffect);
++};
++
++class DelayEffect final : public EchoEffect {
++  public:
++    static QString getId();
++    static EffectManifestPointer getManifest();
++};
++
++class PingPongEffect final : public EchoEffect {
++  public:
++    PingPongEffect()
++            : EchoEffect(StereoRouting::CrossFeedback) {
++    }
++    static QString getId();
++    static EffectManifestPointer getManifest();
+ };
+ 
+ class LowCutEchoEffect final : public EchoEffect {
+diff --git a/src/effects/rx3beatfxtiming.h b/src/effects/rx3beatfxtiming.h
+--- a/src/effects/rx3beatfxtiming.h
++++ b/src/effects/rx3beatfxtiming.h
+@@ -11,6 +11,8 @@
+ 
+ inline bool isEchoEffect(const QString& id) {
+     return id == QStringLiteral("org.mixxx.effects.echo") ||
++            id == QStringLiteral("org.mixxx.effects.delay") ||
++            id == QStringLiteral("org.mixxx.effects.pingpong") ||
+             id == QStringLiteral("org.mixxx.effects.lowcutecho") ||
+             id == QStringLiteral("org.mixxx.effects.spiral");
+ }
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -89,6 +89,13 @@
+     // Run the audio-thread effects path with the same controls the skin uses.
+     std::vector<CSAMPLE> renderBeatFx(int frames,
+             const std::function<CSAMPLE(int)>& inputAtFrame) {
++        return renderStereoBeatFx(frames, [&](int frame) {
++            const CSAMPLE sample = inputAtFrame(frame);
++            return std::array<CSAMPLE, 2>{sample, sample};
++        });
++    }
++    std::vector<CSAMPLE> renderStereoBeatFx(int frames,
++            const std::function<std::array<CSAMPLE, 2>(int)>& inputAtFrame) {
+         constexpr int blockFrames = 256;
+         const auto masterOutput = factory->getOrCreateHandle("[MasterOutput]");
+         auto* engine = effects->getEngineEffectsManager();
+@@ -97,7 +104,9 @@
+         audio.reserve((frames + blockFrames) * 2);
+         for (int offset = 0; offset < frames; offset += blockFrames) {
+             for (int frame = 0; frame < blockFrames; ++frame) {
+-                buffer[2 * frame] = buffer[2 * frame + 1] = inputAtFrame(offset + frame);
++                const auto input = inputAtFrame(offset + frame);
++                buffer[2 * frame] = input[0];
++                buffer[2 * frame + 1] = input[1];
+             }
+             engine->onCallbackStart();
+             engine->processPostFaderInPlace(masterOutput, masterOutput, buffer.data(), blockFrames * 2,
+@@ -820,7 +829,7 @@
+         QCoreApplication::processEvents();
+         auto* menu = panel.findChild<QMenu*>("RX3BankEffectMenu");
+         ASSERT_TRUE(menu); ASSERT_TRUE(menu->isVisible());
+-        EXPECT_EQ(17, menu->actions().size());
++        EXPECT_EQ(19, menu->actions().size());
+         for (auto* action : menu->actions()) {
+             const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(action->data().toString());
+             ASSERT_TRUE(manifest);
+@@ -858,8 +867,9 @@
+     SkinContext context(config(), QString()); QDomDocument node;
+     ASSERT_TRUE(node.setContent(QStringLiteral("<EffectSelector><EffectUnit>1</EffectUnit><Effect>1</Effect></EffectSelector>")));
+     rx3.setup(node.documentElement(), context); generic.setup(node.documentElement(), context);
+-    EXPECT_EQ(18, rx3.count()); // Seventeen processors plus the no-effect item.
+-    for (const auto& id : {LowCutEchoEffect::getId(), RollEffect::getId(), SlipRollEffect::getId(),
++    EXPECT_EQ(20, rx3.count()); // Nineteen processors plus the no-effect item.
++    for (const auto& id : {DelayEffect::getId(), PingPongEffect::getId(),
++                 LowCutEchoEffect::getId(), RollEffect::getId(), SlipRollEffect::getId(),
+                  SpiralEffect::getId(), HelixEffect::getId(), StretchEffect::getId(),
+                  EnigmaJetEffect::getId(), MobiusSawEffect::getId(), MobiusTriangleEffect::getId()}) {
+         const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(id);
+@@ -1382,6 +1392,103 @@
+     EXPECT_GT(SampleUtil::sumSquared(resumed.data(), resumed.size()), 0.001);
+     ControlObject::set(ConfigKey("[RX3BeatFx]", "xpad_hold"), 0);
+     EXPECT_EQ(0, enabled());
++}
++
++TEST_F(Rx3BeatFxTest, DelayAndPingPongBankAndXPadSetExactStereoRepeats) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    const QStringList ids{DelayEffect::getId(), PingPongEffect::getId()};
++    for (int index = 0; index < ids.size(); ++index) {
++        ASSERT_NO_FATAL_FAILURE(choose(panel, index, ids[index]));
++    }
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    panel.setAmount(1);
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    const QPoint sixteenthBeat(pad->width() / 16, pad->height() / 2);
++    const QPoint threeQuarterBeat(pad->width() * 9 / 16, pad->height() / 2);
++    const auto silence = [](int) { return 0.0f; };
++
++    for (int index = 0; index < ids.size(); ++index) {
++        const auto& id = ids[index];
++        SCOPED_TRACE(qPrintable(id));
++        const bool pingPong = id == PingPongEffect::getId();
++        const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(id);
++        ASSERT_TRUE(manifest);
++        ASSERT_EQ(manifest->uniqueId(), panel.bankId(index));
++        QTest::mouseClick(bank(panel, index), Qt::LeftButton);
++        ASSERT_EQ(1, enabled());
++        ASSERT_EQ(id, slot->id());
++        ASSERT_EQ(QStringLiteral("delay_time"), panel.parameterId());
++        const double feedback = rx3FxParameter(slot, "feedback_amount")->getValue();
++        EXPECT_NEAR(pingPong ? std::pow(10.0, -3.0 / 20.0) : 0.0, feedback, 0.000001);
++        ASSERT_DOUBLE_EQ(pingPong ? 1 : 0, rx3FxParameter(slot, "pingpong_amount")->getValue());
++        panel.setActive(false);
++
++        for (const int period : {1500, 18000}) {
++            SCOPED_TRACE(period);
++            const bool longDelay = period == 18000;
++            QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier, sixteenthBeat);
++            const auto padPosition = longDelay ? threeQuarterBeat : sixteenthBeat;
++            if (longDelay) {
++                QMouseEvent move(QEvent::MouseMove, QPointF(padPosition),
++                        pad->mapToGlobal(padPosition), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
++                QCoreApplication::sendEvent(pad, &move);
++            }
++            ASSERT_EQ(1, enabled());
++            ASSERT_DOUBLE_EQ(longDelay ? 0.75 : 1.0 / 16,
++                    rx3FxParameter(slot, "delay_time")->getValue());
++            renderBeatFx(1024, silence);
++
++            // Test both a stereo original for Delay and a centered original
++            // for Ping Pong. The dry signal keeps its original stereo image.
++            constexpr int impulseFrame = 64;
++            const std::array<CSAMPLE, 2> impulse{0.25f, pingPong ? 0.25f : 0.125f};
++            const auto dry = renderStereoBeatFx(256, [&](int frame) {
++                return frame == impulseFrame ? impulse : std::array<CSAMPLE, 2>{};
++            });
++            EXPECT_FLOAT_EQ(impulse[0], dry[2 * impulseFrame]);
++            EXPECT_FLOAT_EQ(impulse[1], dry[2 * impulseFrame + 1]);
++
++            if (longDelay) {
++                // The same timing/routing applies if released before the first repeat.
++                QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, padPosition);
++                ASSERT_EQ(0, enabled());
++            }
++            const auto audio = renderBeatFx(6 * period, silence);
++            const int repeats = pingPong ? 6 : 1;
++            int nextRepeat = 1;
++            double unexpectedPeak = 0;
++            for (size_t sample = 0; sample + 1 < audio.size(); sample += 2) {
++                const auto repeatFrame = nextRepeat * period - (256 - impulseFrame);
++                if (nextRepeat <= repeats && sample == 2 * static_cast<size_t>(repeatFrame)) {
++                    if (pingPong) {
++                        const size_t channel = (nextRepeat - 1) % 2;
++                        const double expected = impulse[0] * std::pow(feedback, nextRepeat - 1);
++                        EXPECT_NEAR(expected, audio[sample + channel], 0.00001);
++                        EXPECT_FLOAT_EQ(0.0f, audio[sample + 1 - channel]);
++                    } else {
++                        EXPECT_FLOAT_EQ(impulse[0], audio[sample]);
++                        EXPECT_FLOAT_EQ(impulse[1], audio[sample + 1]);
++                    }
++                    ++nextRepeat;
++                } else {
++                    unexpectedPeak = std::max(unexpectedPeak,
++                            double(std::max(std::abs(audio[sample]), std::abs(audio[sample + 1]))));
++                }
++            }
++            EXPECT_EQ(repeats + 1, nextRepeat);
++            EXPECT_LT(unexpectedPeak, 0.00001);
++            if (!longDelay) {
++                QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, padPosition);
++                ASSERT_EQ(0, enabled());
++                renderBeatFx(48000, silence);
++            }
++        }
++        EXPECT_EQ(manifest->uniqueId(), panel.bankId(index));
++    }
+ }
+ 
+ TEST_F(Rx3BeatFxTest, LowCutEchoBankAndXPadKeepTheExactBeatOnRelease) {
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -18,7 +18,8 @@
+ inline bool isRx3BeatFx(const EffectManifestPointer& manifest) {
+     if (!manifest) return false;
+     static const QStringList ids{
+-            "org.mixxx.effects.echo", "org.mixxx.effects.reverb",
++            "org.mixxx.effects.delay", "org.mixxx.effects.echo", "org.mixxx.effects.pingpong",
++            "org.mixxx.effects.reverb",
+             "org.mixxx.effects.lowcutecho", "org.mixxx.effects.roll", "org.mixxx.effects.sliproll",
+             "org.mixxx.effects.spiral", "org.mixxx.effects.helix", "org.mixxx.effects.stretch",
+             "org.mixxx.effects.flanger", "org.mixxx.effects.phaser",
+@@ -74,9 +75,12 @@
+     // Performance starting points inspired by the DJM-900 family. These are
+     // voicings of Mixxx's DSP, not measured models of the hardware algorithms.
+     // Keep the unit's LEVEL/DEPTH mix independent from TIME / X-PAD.
+-    if (rx3::isEchoEffect(manifest->id())) {
++    const auto effectId = manifest->id();
++    if (effectId == QStringLiteral("org.mixxx.effects.echo") ||
++            effectId == QStringLiteral("org.mixxx.effects.lowcutecho") ||
++            effectId == QStringLiteral("org.mixxx.effects.spiral")) {
+         rx3SetFxParameter(slot, "feedback_amount",
+-                manifest->id() == QStringLiteral("org.mixxx.effects.spiral") ? 0.6 : 0.55);
++                effectId == QStringLiteral("org.mixxx.effects.spiral") ? 0.6 : 0.55);
+         rx3SetFxParameter(slot, "pingpong_amount", 0);
+     } else if (manifest->id().endsWith(".reverb")) {
+         rx3SetFxParameter(slot, "decay", 0.6);
