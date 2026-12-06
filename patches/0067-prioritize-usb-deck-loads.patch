@@ -1,0 +1,694 @@
+diff --git a/src/library/rekordbox/rekordboxruntimetrackmodel.cpp b/src/library/rekordbox/rekordboxruntimetrackmodel.cpp
+--- a/src/library/rekordbox/rekordboxruntimetrackmodel.cpp
++++ b/src/library/rekordbox/rekordboxruntimetrackmodel.cpp
+@@ -25,6 +25,11 @@
+ 
+ namespace mixxx::rekordbox {
+ namespace {
++
++constexpr int kAnalysisPrefetchRows = 120;
++constexpr int kVisibleWaveformBatchSize = 12;
++constexpr int kScrollIdleMs = 50;
++constexpr int kTrackLoadRetryMs = 20;
+ 
+ const QStringList kColumns{
+         LIBRARYTABLE_ID,
+@@ -124,6 +129,9 @@
+                   parent,
+                   pTrackCollectionManager,
+                   "mixxx.db.model.rekordbox_usb_runtime") {
++    m_previewReadTimer.setSingleShot(true);
++    connect(&m_previewReadTimer, &QTimer::timeout,
++            this, &RekordboxRuntimeTrackModel::startNextPreviewRead);
+     refreshBrowserCacheBudget();
+     auto* budgetTimer = new QTimer(this);
+     connect(budgetTimer, &QTimer::timeout, this, &RekordboxRuntimeTrackModel::refreshBrowserCacheBudget);
+@@ -236,6 +244,8 @@
+         QString viewKey) {
+     beginResetModel();
+     ++m_previewGeneration;
++    m_previewReadTimer.stop();
++    m_lastScroll.invalidate();
+     if (m_analysisCancelled) m_analysisCancelled->store(true);
+     m_analysisPrefetchStarted = false;
+     refreshBrowserCacheBudget();
+@@ -249,8 +259,10 @@
+     m_rows = std::move(rows);
+     for (int row = 0; row < m_rows.size(); ++row) {
+         const auto id = m_rows[row].rekordboxId;
+-        if (!m_rowsByTrackId.contains(id) && m_rows[row].analysisState == RuntimeAnalysisState::Unknown)
++        if (row < kAnalysisPrefetchRows && !m_rowsByTrackId.contains(id) &&
++                m_rows[row].analysisState == RuntimeAnalysisState::Unknown) {
+             m_analysisRequests.enqueue(id);
++        }
+         m_rowsByTrackId[id].append(row);
+     }
+     const auto state = m_session ? m_session->sessionState() : nullptr;
+@@ -451,18 +463,27 @@
+     const auto state = sessionState();
+     const auto key = previewCacheKey(id, 0);
+     const auto generation = m_previewGeneration;
++    const auto viewportGeneration = m_viewportGeneration;
+     m_previewReadRunning = true;
+-    auto* watcher = new QFutureWatcher<QImage>(this);
+-    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, id, key, state, generation] {
++    auto* watcher = new QFutureWatcher<std::optional<QImage>>(this);
++    connect(watcher, &QFutureWatcher<std::optional<QImage>>::finished, this,
++            [this, watcher, id, key, state, generation, viewportGeneration] {
+         auto artwork = watcher->result();
+         watcher->deleteLater();
+         m_previewReadRunning = false;
+-        if (state && state->isActive()) {
+-            const int cost = int((artwork.sizeInBytes() + 1023) / 1024) + 1;
+-            m_artworkPreviewCache.insert(key, new QImage(std::move(artwork)), cost);
+-        }
+-        if (generation == m_previewGeneration) m_pendingArtworkPreviews.remove(id);
+-        if (state && state->isActive() && state == sessionState()) {
++        const bool active = state && state->isActive();
++        if (artwork && active) {
++            const int cost = int((artwork->sizeInBytes() + 1023) / 1024) + 1;
++            m_artworkPreviewCache.insert(key, new QImage(std::move(*artwork)), cost);
++        }
++        if (generation == m_previewGeneration && viewportGeneration == m_viewportGeneration) {
++            if (!artwork && active) {
++                m_artworkRequests.prepend(id);
++            } else {
++                m_pendingArtworkPreviews.remove(id);
++            }
++        }
++        if (artwork && active && state == sessionState()) {
+             const int column = fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_COVERART);
+             const auto rows = m_rowsByTrackId.value(id);
+             for (const auto row : rows) {
+@@ -472,13 +493,39 @@
+         }
+         schedulePreviewRead();
+     });
+-    watcher->setFuture(QtConcurrent::run([session, id] { return session->loadTrackArtwork(id, 128); }));
+-}
+-
+-void RekordboxRuntimeTrackModel::schedulePreviewRead() {
+-    // Defer until the list is published and painting has queued visible rows.
+-    // No USB file reads or analysis inspection run on the GUI/audio thread.
+-    QTimer::singleShot(m_previewRequests.isEmpty() && m_artworkRequests.isEmpty() ? 5 : 0, this, [this] { startNextPreviewRead(); });
++    watcher->setFuture(QtConcurrent::run([session, id]() -> std::optional<QImage> {
++        if (session->hasPendingTrackLoads()) return std::nullopt;
++        return session->loadTrackArtwork(id, 128);
++    }));
++}
++
++void RekordboxRuntimeTrackModel::browserViewportChanged() {
++    ++m_viewportGeneration;
++    m_previewRequests.clear();
++    m_artworkRequests.clear();
++    m_pendingWaveformPreviews.clear();
++    m_pendingArtworkPreviews.clear();
++    if (m_analysisCancelled) m_analysisCancelled->store(true);
++    if (m_waveformCancelled) m_waveformCancelled->store(true);
++    m_lastScroll.start();
++    m_previewReadTimer.stop();
++    schedulePreviewRead();
++}
++
++void RekordboxRuntimeTrackModel::schedulePreviewRead(int minimumDelayMs) {
++    if (m_previewReadRunning || !m_session) return;
++    const bool visibleRequests = !m_previewRequests.isEmpty() || !m_artworkRequests.isEmpty();
++    if (!visibleRequests && m_analysisRequests.isEmpty()) return;
++    // Give the first paint a chance to queue the visible rows, then favor
++    // those rows over analysis prefetch. Coalesce requests during scrolling.
++    int delay = qMax(minimumDelayMs, visibleRequests ? 0 : 5);
++    if (m_lastScroll.isValid()) {
++        delay = int(qMax<qint64>(delay, kScrollIdleMs - m_lastScroll.elapsed()));
++    }
++    if (m_session->hasPendingTrackLoads()) delay = qMax(delay, kTrackLoadRetryMs);
++    if (!m_previewReadTimer.isActive() || m_previewReadTimer.remainingTime() > delay) {
++        m_previewReadTimer.start(delay);
++    }
+ }
+ 
+ void RekordboxRuntimeTrackModel::startNextAnalysisRead() {
+@@ -531,67 +578,69 @@
+         m_pendingWaveformPreviews.clear();
+         return;
+     }
+-    const bool decodePreview = !m_previewRequests.isEmpty();
+-    if (!decodePreview && !m_artworkRequests.isEmpty()) {
+-        startNextArtworkRead();
++    if (m_session->hasPendingTrackLoads() ||
++            (m_lastScroll.isValid() && m_lastScroll.elapsed() < kScrollIdleMs)) {
++        schedulePreviewRead();
+         return;
+     }
+-    if (!decodePreview && m_analysisRequests.isEmpty()) return;
+-    if (!decodePreview) {
+-        startNextAnalysisRead();
++    if (m_previewRequests.isEmpty()) {
++        if (!m_artworkRequests.isEmpty()) {
++            startNextArtworkRead();
++        } else if (!m_analysisRequests.isEmpty()) {
++            startNextAnalysisRead();
++        }
+         return;
+     }
+-    const auto request = decodePreview
+-            ? m_previewRequests.dequeue()
+-            : qMakePair(m_analysisRequests.dequeue(), WaveformMode::ThreeBand);
+-    const auto rekordboxId = request.first;
+-    const auto mode = request.second;
+-    const quint64 key = quint64(rekordboxId) * 3 + int(mode);
++    QList<QPair<quint32, WaveformMode>> requests;
++    while (!m_previewRequests.isEmpty() && requests.size() < kVisibleWaveformBatchSize) {
++        requests.append(m_previewRequests.dequeue());
++    }
+     const auto session = m_session;
+     const auto generation = m_previewGeneration;
+-    const auto cacheKey = previewCacheKey(rekordboxId, int(mode));
++    const auto viewportGeneration = m_viewportGeneration;
++    const auto cachePrefix = m_cacheSessionPrefix;
++    const auto cancelled = std::make_shared<std::atomic<bool>>(false);
++    m_waveformCancelled = cancelled;
+     m_previewReadRunning = true;
+-    auto* watcher = new QFutureWatcher<WaveformSeries>(this);
+-    connect(watcher, &QFutureWatcher<WaveformSeries>::finished, this,
+-            [this, watcher, rekordboxId, key, cacheKey, state, generation, decodePreview] {
+-                auto preview = watcher->result();
++    auto* watcher = new QFutureWatcher<QList<WaveformSeries>>(this);
++    connect(watcher, &QFutureWatcher<QList<WaveformSeries>>::finished, this,
++            [this, watcher, requests, cachePrefix, state, generation, viewportGeneration] {
++                auto previews = watcher->result();
+                 watcher->deleteLater();
+                 m_previewReadRunning = false;
+-                if (state && state->isActive() && decodePreview) {
+-                    const int cost = int((preview.columns.capacity() * sizeof(RuntimeWaveformColumn) + 1023) / 1024) + 1;
+-                    m_waveformPreviewCache.insert(cacheKey, new WaveformSeries(std::move(preview)), cost);
+-                }
+-                if (generation == m_previewGeneration && state && state->isActive() && state == sessionState()) {
+-                    m_pendingWaveformPreviews.remove(key);
+-                    const int column = fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_PREVIEW);
+-                    if (column >= 0) {
+-                        const auto rows = m_rowsByTrackId.value(rekordboxId);
+-                        for (const auto row : rows) {
+-                            if (generation != m_previewGeneration) break;
+-                            emit dataChanged(index(row, column), index(row, column));
+-                        }
++                m_waveformCancelled.reset();
++                const bool active = state->isActive();
++                const bool sameViewport = active && generation == m_previewGeneration &&
++                        viewportGeneration == m_viewportGeneration;
++                for (auto i = requests.size(); i-- > 0;) {
++                    const auto [id, mode] = requests[i];
++                    const quint64 key = quint64(id) * 3 + int(mode);
++                    if (active && i < previews.size()) {
++                        auto& preview = previews[i];
++                        const auto bytes = preview.columns.capacity() * sizeof(RuntimeWaveformColumn);
++                        const int cost = int((bytes + 1023) / 1024) + 1;
++                        m_waveformPreviewCache.insert(cachePrefix + QString::number(key),
++                                new WaveformSeries(std::move(preview)), cost);
++                    }
++                    if (sameViewport && i >= previews.size()) {
++                        m_previewRequests.prepend(requests[i]);
++                    } else if (sameViewport) {
++                        m_pendingWaveformPreviews.remove(key);
+                     }
+                 }
+-                schedulePreviewRead();
++                const int column = fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_PREVIEW);
++                for (qsizetype i = 0; column >= 0 && i < previews.size() && state->isActive(); ++i) {
++                    if (generation != m_previewGeneration || state != sessionState()) break;
++                    const auto rows = m_rowsByTrackId.value(requests[i].first);
++                    for (const auto row : rows) {
++                        if (generation != m_previewGeneration || !state->isActive()) break;
++                        emit dataChanged(index(row, column), index(row, column));
++                    }
++                }
++                schedulePreviewRead(previews.isEmpty() && sameViewport ? kTrackLoadRetryMs : 0);
+             });
+-    watcher->setFuture(QtConcurrent::run([session, rekordboxId, mode, decodePreview] {
+-        const auto inspected = session->loadTrackAnalysis(rekordboxId);
+-        if (!inspected || !decodePreview) return WaveformSeries{};
+-        auto descriptors = inspected->waveforms;
+-        std::stable_sort(descriptors.begin(), descriptors.end(), [mode](const auto& a, const auto& b) {
+-            return previewWaveformPriority(a.sectionTag, mode) < previewWaveformPriority(b.sectionTag, mode);
+-        });
+-        for (const auto& descriptor : descriptors) {
+-            QString error;
+-            auto payload = session->loadWaveformPayload(descriptor, &error);
+-            if (!payload || payload->isEmpty()) continue;
+-            WaveformSeries preview;
+-            preview.tag = descriptor.sectionTag;
+-            preview.columns = decodeRuntimeWaveformColumns(
+-                    LoadedRuntimeWaveform{descriptor, std::move(*payload)}, 1024);
+-            if (!preview.columns.isEmpty()) return preview;
+-        }
+-        return WaveformSeries{};
++    watcher->setFuture(QtConcurrent::run([session, requests, cancelled] {
++        return session->loadWaveformPreviews(requests, cancelled);
+     }));
+ }
+ 
+diff --git a/src/library/rekordbox/rekordboxruntimetrackmodel.h b/src/library/rekordbox/rekordboxruntimetrackmodel.h
+--- a/src/library/rekordbox/rekordboxruntimetrackmodel.h
++++ b/src/library/rekordbox/rekordboxruntimetrackmodel.h
+@@ -1,11 +1,13 @@
+ #pragma once
+ 
+ #include <QCache>
++#include <QElapsedTimer>
+ #include <QHash>
+ #include <QImage>
+ #include <QList>
+ #include <QQueue>
+ #include <QSet>
++#include <QTimer>
+ 
+ #include <memory>
+ #include <atomic>
+@@ -65,8 +67,8 @@
+     bool updateTrackMood(Track* pTrack, const QString& mood) const override;
+ #endif
+ 
+-    // List activation inspects analysis in the background; visible waveform
+-    // requests take priority over the remaining rows. nullptr means not ready
++    // List activation inspects a limited number of rows in the background;
++    // visible waveform requests take priority. nullptr means not ready
+     // yet; empty columns mean no supported/valid preview is available.
+     // Decoded previews survive list changes, bounded by a memory budget.
+     // Cache keys include the connection UUID; revoked sessions are purged.
+@@ -77,6 +79,7 @@
+     void requestWaveformPreview(const QModelIndex& index, WaveformMode mode);
+     const QImage* artworkPreview(const QModelIndex& index) const;
+     void requestArtworkPreview(const QModelIndex& index);
++    void browserViewportChanged();
+     std::shared_ptr<const SessionState> sessionState() const;
+     // Total waveform + artwork budget, in KiB. Zero suspends new reads under
+     // severe pressure; unknown platform memory uses a conservative fallback.
+@@ -95,7 +98,7 @@
+     void startNextArtworkRead();
+     void refreshBrowserCacheBudget();
+     QString previewCacheKey(quint32 id, int variant) const;
+-    void schedulePreviewRead();
++    void schedulePreviewRead(int minimumDelayMs = 0);
+ 
+     std::shared_ptr<RekordboxUsbSession> m_session;
+     QList<RuntimeTrack> m_rows;
+@@ -113,11 +116,15 @@
+     QQueue<QPair<quint32, WaveformMode>> m_previewRequests;
+     QQueue<quint32> m_analysisRequests;
+     QHash<quint32, QList<int>> m_rowsByTrackId;
++    QTimer m_previewReadTimer;
++    QElapsedTimer m_lastScroll;
++    quint64 m_viewportGeneration{0};
+     // Keep one read in flight even across model resets. A stale completion
+     // releases the worker before starting work for the new list.
+     bool m_previewReadRunning{false};
+     bool m_analysisPrefetchStarted{false};
+     std::shared_ptr<std::atomic<bool>> m_analysisCancelled;
++    std::shared_ptr<std::atomic<bool>> m_waveformCancelled;
+     quint64 m_previewGeneration{0};
+ };
+ 
+diff --git a/src/library/rekordbox/rekordboxusbsession.cpp b/src/library/rekordbox/rekordboxusbsession.cpp
+--- a/src/library/rekordbox/rekordboxusbsession.cpp
++++ b/src/library/rekordbox/rekordboxusbsession.cpp
+@@ -10,11 +10,13 @@
+ #include <QImageReader>
+ #include <QCoreApplication>
+ #include <QFutureWatcher>
+-#include <QtConcurrentRun>
++#include <QScopeGuard>
++#include <QtConcurrent/qtconcurrenttask.h>
+ #include <QUuid>
+ #include <QSet>
+ #include <algorithm>
+ #include <functional>
++#include <utility>
+ 
+ #include "library/rekordbox/rekordboxanlzreader.h"
+ #include "library/rekordbox/rekordboxdatabase.h"
+@@ -497,8 +499,12 @@
+ 
+ int RekordboxUsbSession::prefetchTrackAnalyses(const QList<quint32>& ids,
+         std::shared_ptr<const std::atomic<bool>> cancelled) {
++    const auto shouldYield = [&] {
++        return hasPendingTrackLoads() || m_foregroundAnalysisRequests.load() > 0 ||
++                !m_sessionState->isActive() || (cancelled && cancelled->load());
++    };
+     const std::unique_lock<std::mutex> analysisLock(m_analysisMutex, std::try_to_lock);
+-    if (!analysisLock.owns_lock() || m_foregroundAnalysisRequests.load() > 0) return 0;
++    if (!analysisLock.owns_lock() || shouldYield()) return 0;
+     std::shared_ptr<RuntimeCatalog> catalog;
+     QString root;
+     {
+@@ -512,15 +518,14 @@
+     workTime.start();
+     int completed = 0;
+     for (const auto id : ids) {
+-        if (completed >= kAnalysisPrefetchBatchSize || m_foregroundAnalysisRequests.load() > 0 ||
+-                !m_sessionState->isActive() || (cancelled && cancelled->load()) ||
++        if (completed >= kAnalysisPrefetchBatchSize || shouldYield() ||
+                 (!inspected.isEmpty() && workTime.elapsed() >= 8)) break;
+         auto track = catalog->findTrack(id);
+         if (track && track->analysisState == RuntimeAnalysisState::Unknown) {
+             // Verify the whole batch before reading its first ANLZ and again
+             // before publishing. Cached metadata alone initiates no USB I/O.
+             if (inspected.isEmpty()) {
+-                if (!refresh()) return 0;
++                if (!refresh() || shouldYield()) return 0;
+                 workTime.restart();
+             }
+             applyAnlz(root, m_sessionId, &*track);
+@@ -529,7 +534,7 @@
+         ++completed;
+     }
+     if (inspected.isEmpty()) return completed;
+-    if (!refresh()) return 0;
++    if (shouldYield() || !refresh()) return 0;
+     const std::lock_guard<std::mutex> lock(m_mutex);
+     if (m_state != UsbSessionState::Ready || m_catalog != catalog || !m_sessionState->isActive()) return 0;
+     for (const auto& track : inspected) {
+@@ -566,6 +571,20 @@
+ 
+ std::optional<QByteArray> RekordboxUsbSession::loadWaveformPayload(
+         const RuntimeWaveform& descriptor, QString* error) {
++    if (!refresh()) {
++        if (error) *error = QStringLiteral("Session or PDB source is no longer valid");
++        return std::nullopt;
++    }
++    auto payload = readWaveformPayload(descriptor, error);
++    if (payload && !refresh()) {
++        if (error) *error = QStringLiteral("Session source changed during payload read");
++        return std::nullopt;
++    }
++    return payload;
++}
++
++std::optional<QByteArray> RekordboxUsbSession::readWaveformPayload(
++        const RuntimeWaveform& descriptor, QString* error) {
+     if (error) {
+         error->clear();
+     }
+@@ -575,9 +594,6 @@
+         }
+         return std::nullopt;
+     };
+-    if (!refresh()) {
+-        return fail(QStringLiteral("Session or PDB source is no longer valid"));
+-    }
+     QString root;
+     RuntimeWaveform expected;
+     {
+@@ -664,14 +680,58 @@
+             !verifyFingerprint()) {
+         return fail(QStringLiteral("Waveform truncated or changed during payload read"));
+     }
+-    if (!refresh()) {
+-        return fail(QStringLiteral("Session source changed during payload read"));
+-    }
+     const std::lock_guard<std::mutex> lock(m_mutex);
+     if (m_state != UsbSessionState::Ready || !m_catalog || expected.sessionId != m_sessionId) {
+         return fail(QStringLiteral("Session invalidated during payload read"));
+     }
+     return payload;
++}
++
++QList<WaveformSeries> RekordboxUsbSession::loadWaveformPreviews(
++        const QList<QPair<quint32, WaveformMode>>& requests,
++        const std::shared_ptr<const std::atomic<bool>>& cancelled) {
++    const auto shouldYield = [&] {
++        return hasPendingTrackLoads() || (cancelled && cancelled->load());
++    };
++    if (requests.isEmpty() || shouldYield()) return {};
++    QList<quint32> ids;
++    ids.reserve(requests.size());
++    for (const auto& request : requests) ids.append(request.first);
++    const int prepared = prefetchTrackAnalyses(ids, cancelled);
++    const auto currentCatalog = catalog();
++    if (!prepared || !currentCatalog || shouldYield() || !refresh()) return {};
++
++    // Validate the PDB once around the batch. Each payload still verifies
++    // its own ANLZ file and catalog descriptor.
++    QList<WaveformSeries> previews;
++    previews.reserve(prepared);
++    for (int i = 0; i < prepared; ++i) {
++        if (shouldYield()) break;
++        const auto [id, mode] = requests[i];
++        const auto track = currentCatalog->findTrack(id);
++        WaveformSeries preview;
++        if (track) {
++            auto descriptors = track->waveforms;
++            std::stable_sort(descriptors.begin(), descriptors.end(), [mode](const auto& a, const auto& b) {
++                return previewWaveformPriority(a.sectionTag, mode) <
++                        previewWaveformPriority(b.sectionTag, mode);
++            });
++            for (const auto& descriptor : std::as_const(descriptors)) {
++                if (shouldYield()) break;
++                auto payload = readWaveformPayload(descriptor, nullptr);
++                if (!payload || payload->isEmpty()) continue;
++                preview.tag = descriptor.sectionTag;
++                preview.columns = decodeRuntimeWaveformColumns(
++                        LoadedRuntimeWaveform{descriptor, std::move(*payload)}, 1024);
++                if (!preview.columns.isEmpty()) break;
++            }
++        }
++        if (shouldYield()) break;
++        previews.append(std::move(preview));
++    }
++    // Defer validation as well when a deck is waiting for the same drive.
++    if (previews.isEmpty() || shouldYield() || !refresh()) return {};
++    return previews;
+ }
+ 
+ void RekordboxUsbSession::invalidateLocked() {
+@@ -776,7 +836,7 @@
+         }
+         if (loadedTags.contains(candidate.sectionTag)) continue;
+         QString waveformError;
+-        auto payload = loadWaveformPayload(candidate, &waveformError);
++        auto payload = readWaveformPayload(candidate, &waveformError);
+         if (payload && !payload->isEmpty()) {
+             loadedWaveforms.append(LoadedRuntimeWaveform{candidate, std::move(*payload)});
+             loadedTags.insert(candidate.sectionTag);
+@@ -786,8 +846,10 @@
+         }
+     }
+     if (cancelled && cancelled->load()) return {};
++    // loadTrackAnalysis validated the PDB before the waveforms, and
++    // loadTrackArtwork validates it again even when there is no artwork.
+     const auto artwork = loadTrackArtwork(rekordboxId);
+-    if (cancelled && cancelled->load()) return {};
++    if ((cancelled && cancelled->load()) || !sessionState->isActive()) return {};
+     auto projected = RekordboxTrackAdapter::createTemporaryTrack(
+             *runtimeTrack, sessionState, std::move(loadedWaveforms), error);
+     if (projected) projected->setProperty("rekordboxArtwork", artwork);
+@@ -859,7 +921,13 @@
+                 ready(std::move(track));
+             });
+     auto* guiThread = QCoreApplication::instance()->thread();
+-    watcher->setFuture(QtConcurrent::run([session = std::move(session), rekordboxId, guiThread, cancelled] {
++    // Publish the priority before the task enters the pool, so queued browser
++    // work can yield even when all workers are busy.
++    if (session) ++session->m_pendingTrackLoads;
++    auto load = [session = std::move(session), rekordboxId, guiThread, cancelled] {
++        const auto finishLoad = qScopeGuard([&] {
++            if (session) --session->m_pendingTrackLoads;
++        });
+         QString error;
+         auto track = session ? session->createTemporaryTrack(rekordboxId, &error, cancelled) : TrackPointer();
+         if (!track && !cancelled->load() && !error.isEmpty())
+@@ -868,7 +936,8 @@
+         // before delivery; pool threads have no event loop for Track slots.
+         if (track) track->moveToThread(guiThread);
+         return track;
+-    }));
++    };
++    watcher->setFuture(QtConcurrent::task(std::move(load)).withPriority(1).spawn());
+ }
+ 
+ QString RekordboxUsbSession::extendedDatabasePath() const {
+diff --git a/src/library/rekordbox/rekordboxusbsession.h b/src/library/rekordbox/rekordboxusbsession.h
+--- a/src/library/rekordbox/rekordboxusbsession.h
++++ b/src/library/rekordbox/rekordboxusbsession.h
+@@ -10,6 +10,7 @@
+ #include "library/rekordbox/rekordboxdevice.h"
+ #include "library/rekordbox/rekordboxruntimecatalog.h"
+ #include "library/rekordbox/rekordboxsessionstate.h"
++#include "library/rekordbox/rekordboxwaveformimporter.h"
+ #include "track/track_decl.h"
+ 
+ class QObject;
+@@ -49,6 +50,9 @@
+     static constexpr int kAnalysisPrefetchBatchSize = 16;
+     int prefetchTrackAnalyses(const QList<quint32>& ids,
+             std::shared_ptr<const std::atomic<bool>> cancelled = {});
++    bool hasPendingTrackLoads() const {
++        return m_pendingTrackLoads.load() != 0;
++    }
+     // Explicit USB write, off GUI/audio threads; returns an error or empty.
+     QString writeList(const QString& name, const QList<quint32>& ids, bool history = false);
+     QString writePerformance(const PerformanceEdit& edit);
+@@ -58,6 +62,11 @@
+     // of the sealed catalog; returned bytes own their storage.
+     std::optional<QByteArray> loadWaveformPayload(
+             const RuntimeWaveform& descriptor, QString* error = nullptr);
++    // Browser-only batch. Each entry in the completed prefix is a thumbnail,
++    // or an empty series for a track with no usable waveform.
++    QList<WaveformSeries> loadWaveformPreviews(
++            const QList<QPair<quint32, WaveformMode>>& requests,
++            const std::shared_ptr<const std::atomic<bool>>& cancelled);
+     // Bounded image decode with the same volume/session guards as deck loads.
+     // Worker-thread I/O only; browser thumbnails never project a Track.
+     QImage loadTrackArtwork(quint32 rekordboxId, int maxSize = 512);
+@@ -85,10 +94,15 @@
+ 
+   private:
+     void invalidateLocked();
++    // The caller validates the PDB around the operation. Each read still
++    // validates the catalog descriptor and both fingerprints of the ANLZ file.
++    std::optional<QByteArray> readWaveformPayload(
++            const RuntimeWaveform& descriptor, QString* error);
+     // Serializes lazy publication with performance writes. File I/O does not
+     // hold m_mutex, so invalidation can still revoke an in-flight inspection.
+     std::mutex m_analysisMutex;
+     std::atomic<int> m_foregroundAnalysisRequests{0};
++    std::atomic<int> m_pendingTrackLoads{0};
+     // Serialize PDB validation with writes, never with GUI state queries.
+     // When both are needed: analysis -> device I/O -> short state lock.
+     std::mutex m_deviceMutex;
+diff --git a/src/test/rekordboxusbsession_test.cpp b/src/test/rekordboxusbsession_test.cpp
+--- a/src/test/rekordboxusbsession_test.cpp
++++ b/src/test/rekordboxusbsession_test.cpp
+@@ -11,6 +11,7 @@
+ #include <QThread>
+ #include <QThreadPool>
+ #include <QSemaphore>
++#include <QScopeGuard>
+ #include <QtConcurrentRun>
+ #include <QDir>
+ #include <QDirIterator>
+@@ -339,13 +340,14 @@
+     ~PausedBrowserPreviewReads() {
+         resume();
+         m_pool->waitForDone();
+-    }
+-    void resume() {
++        m_pool->setMaxThreadCount(m_maxThreads);
++    }
++    void resume(bool keepSingleWorker = false) {
+         if (!m_paused) return;
+         m_paused = false;
+         m_gate.release();
+         m_blocker.waitForFinished();
+-        m_pool->setMaxThreadCount(m_maxThreads);
++        if (!keepSingleWorker) m_pool->setMaxThreadCount(m_maxThreads);
+     }
+   private:
+     QThreadPool* m_pool;
+@@ -879,6 +881,41 @@
+     ASSERT_NE(nullptr, preview);
+     EXPECT_EQ(QByteArray("PWV4"), preview->tag);
+     model.clearSession();
++}
++
++TEST_F(RekordboxRuntimeTrackModelTest, ScrollDropsQueuedOffscreenWaveforms) {
++    QTemporaryDir volume;
++    Rows data;
++    for (int id : {1, 2}) {
++        const auto owner = QStringLiteral("/Contents/%1.mp3").arg(id);
++        const auto analysis = QStringLiteral("/PIONEER/USBANLZ/%1.DAT").arg(id);
++        data.append({0, track(id, owner.toUtf8(), analysis.toUtf8())});
++        ASSERT_TRUE(write(volume.path() + analysis, syntheticBrowserPreview(owner)));
++    }
++    ASSERT_TRUE(write(pdb(volume), database(data)));
++    auto session = std::make_shared<RekordboxUsbSession>(volume.path());
++    ASSERT_TRUE(session->load());
++    RekordboxRuntimeTrackModel model(nullptr, trackCollectionManager());
++    model.showPlaylist(session, {1, 2}, 12);
++    ProxyTrackModel proxy(&model);
++    MetadataOnlyUsbTable table(config());
++    table.QTableView::setModel(&proxy);
++
++    const auto first = model.index(0, 0);
++    const auto second = model.index(1, 0);
++    model.requestWaveformPreview(first, WaveformMode::ThreeBand);
++    ASSERT_TRUE(QMetaObject::invokeMethod(&table, "slotScrollValueChanged",
++            Qt::DirectConnection, Q_ARG(int, 1)));
++    model.requestWaveformPreview(second, WaveformMode::ThreeBand);
++    ASSERT_TRUE(waitForBrowserPreview([&] {
++        return model.waveformPreview(second, WaveformMode::ThreeBand) != nullptr;
++    }));
++    EXPECT_EQ(nullptr, model.waveformPreview(first, WaveformMode::ThreeBand));
++    EXPECT_FALSE(model.waveformPreview(second, WaveformMode::ThreeBand)->columns.isEmpty());
++    model.requestWaveformPreview(first, WaveformMode::ThreeBand);
++    EXPECT_TRUE(waitForBrowserPreview([&] {
++        return model.waveformPreview(first, WaveformMode::ThreeBand) != nullptr;
++    }));
+ }
+ 
+ TEST_F(RekordboxRuntimeTrackModelTest, InvalidationDuringBackgroundReadDoesNotPublishOrResumeTheQueue) {
+@@ -2486,6 +2523,48 @@
+     model.clearSession();
+ }
+ 
++TEST_F(RekordboxRuntimeTrackModelTest, DeckLoadOvertakesQueuedBrowserWorkOnOneWorker) {
++    QTemporaryDir volume;
++    Rows data;
++    for (int id : {1, 2}) {
++        const auto owner = QStringLiteral("/Contents/%1.mp3").arg(id);
++        const auto analysis = QStringLiteral("/PIONEER/USBANLZ/%1.DAT").arg(id);
++        data.append({0, track(id, owner.toUtf8(), analysis.toUtf8())});
++        ASSERT_TRUE(write(volume.path() + owner, "audio fixture"));
++        ASSERT_TRUE(write(volume.path() + analysis, syntheticBrowserPreview(owner)));
++    }
++    ASSERT_TRUE(write(pdb(volume), database(data)));
++    auto session = std::make_shared<RekordboxUsbSession>(volume.path());
++    ASSERT_TRUE(session->load());
++    PausedBrowserPreviewReads paused;
++    RekordboxRuntimeTrackModel model(nullptr, trackCollectionManager());
++    model.showPlaylist(session, {1, 2}, 12);
++    const auto first = model.index(0, 0);
++    model.requestWaveformPreview(first, WaveformMode::ThreeBand);
++    QCoreApplication::processEvents();
++    QSemaphore gate;
++    auto barrier = QtConcurrent::run([&] { gate.acquire(); });
++    auto releaseBarrier = qScopeGuard([&] {
++        gate.release();
++        barrier.waitForFinished();
++    });
++    TrackPointer loaded;
++    model.requestTrack(model.index(1, 0), &model,
++            [&](TrackPointer selected) { loaded = std::move(selected); }, "[Channel1]");
++    EXPECT_TRUE(session->hasPendingTrackLoads());
++    EXPECT_EQ(0, session->prefetchTrackAnalyses({1}));
++    paused.resume(true);
++    ASSERT_TRUE(waitForBrowserPreview([&] { return bool(loaded); }));
++    EXPECT_EQ(2u, loaded->getSourceBinding().rekordboxId());
++    EXPECT_FALSE(barrier.isFinished());
++    gate.release();
++    barrier.waitForFinished();
++    releaseBarrier.dismiss();
++    EXPECT_TRUE(waitForBrowserPreview([&] {
++        return model.waveformPreview(first, WaveformMode::ThreeBand) != nullptr;
++    }));
++}
++
+ TEST_F(RekordboxRuntimeTrackModelTest, AsyncLoadsDiscardDestroyedReceiversAndRevokedSessions) {
+     QTemporaryDir volume;
+     ASSERT_TRUE(write(pdb(volume), database(rows())));
+diff --git a/src/widget/wtracktableview.cpp b/src/widget/wtracktableview.cpp
+--- a/src/widget/wtracktableview.cpp
++++ b/src/widget/wtracktableview.cpp
+@@ -360,6 +360,14 @@
+ 
+ void WTrackTableView::slotScrollValueChanged(int /*unused*/) {
+     enableCachedOnly();
++    auto* sourceModel = model();
++    while (auto* proxy = qobject_cast<QAbstractProxyModel*>(sourceModel)) {
++        sourceModel = proxy->sourceModel();
++    }
++    if (auto* usbModel =
++                    qobject_cast<mixxx::rekordbox::RekordboxRuntimeTrackModel*>(sourceModel)) {
++        usbModel->browserViewportChanged();
++    }
+ }
+ 
+ void WTrackTableView::selectionChanged(

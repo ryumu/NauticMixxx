@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prioritize USB deck LOAD over browser waveform, artwork and analysis reads. Cancel stale waveform work while scrolling and bound analysis prefetch to the first 120 rows. Validate the USB export around grouped waveform reads while retaining each ANLZ file's fingerprint checks.
+
 - Restore FLX4 SHIFT + BROWSE short presses to BACK while preserving the held SHORTCUT gesture and preventing duplicate or covered-page navigation.
 
 - Increase Smart CFX filter resonance to Q=1.5 across all three presets while preserving center bypass and previous QuickEffect settings on disable.
