@@ -1,0 +1,46 @@
+name: NauticMixxx Raspberry Pi Trixie deb
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie-slim
+    timeout-minutes: 240
+    env:
+      RX3_BUILD_ROOT: ${{ github.workspace }}/build/trixie-arm64
+      RX3_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and package tools
+        run: |
+          sh scripts/install-linux-build-deps.sh
+          apt-get install -y --no-install-recommends dpkg-dev file nodejs xvfb xauth mesa-utils desktop-file-utils libgl1-mesa-dri
+      - name: Build portable ARM64 and run native tests
+        run: sh scripts/build-mixxx-rx3-linux.sh
+      - name: Validate stage
+        run: |
+          python3 scripts/test-linux-package.py --stage "$RX3_BUILD_ROOT/stage"
+          xvfb-run -a python3 scripts/smoke-linux-gui.py "$RX3_BUILD_ROOT/stage" "$RX3_BUILD_ROOT"
+      - name: Build deb and install it
+        run: |
+          sh packaging/linux/build-trixie-deb.sh "$RX3_BUILD_ROOT/stage" "$RX3_BUILD_ROOT/dist"
+          apt-get install -y "$RX3_BUILD_ROOT"/dist/*.deb
+          dpkg --verify nauticmixxx
+          desktop-file-validate /usr/share/applications/org.nauticsoftware.NauticMixxx.desktop
+          QT_QPA_PLATFORM=offscreen nauticmixxx --version
+          xvfb-run -a python3 scripts/smoke-linux-gui.py /opt/nauticmixxx "$RX3_BUILD_ROOT"
+          cp docs/RASPBERRY-PI-DEB-JA.md "$RX3_BUILD_ROOT/dist/"
+          cd "$RX3_BUILD_ROOT/dist"
+          sha256sum ./*.deb > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nauticmixxx-trixie-arm64-${{ github.run_id }}
+          path: ${{ env.RX3_BUILD_ROOT }}/dist/
+          if-no-files-found: error
+          retention-days: 7
