@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add ENIGMA JET, MOBIUS SAW and MOBIUS TRIANGLE to Beat FX and Bank. X-PAD sets the full sweep cycle, and the BEAT buttons extend it to 64 beats.
+
 - Add SPIRAL and HELIX to Beat FX, including Bank registration and X-PAD beat lengths. SPIRAL raises the pitch in the feedback path and rings out on release. HELIX blends a captured beat loop with the live signal via Hold.
 
 - Add SLIP ROLL to the Beat FX selector and Bank. X-PAD selects the capture length, and LEVEL/DEPTH sets how much loop audio is layered over the live signal.
