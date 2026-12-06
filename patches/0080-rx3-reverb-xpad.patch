@@ -1,0 +1,113 @@
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -1416,6 +1416,56 @@
+     }
+ }
+ 
++TEST_F(Rx3BeatFxTest, ReverbXPadChangesDecayWithoutTurningOffActiveBank) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    panel.resize(1240, 60);
++    parent.resize(1280, 80);
++    parent.show();
++    panel.show();
++    const auto reverb = effects->getBackendManager()->getManifestFromUniqueId(ReverbEffect::getId());
++    ASSERT_TRUE(reverb);
++    panel.registerBank(0, reverb);
++    panel.recallBank(0);
++    ASSERT_EQ(1, enabled());
++    ASSERT_EQ("decay", panel.parameterId());
++    const auto decay = WRx3BeatFx::parameterForId(slot, "decay");
++    ASSERT_TRUE(decay);
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    QCoreApplication::processEvents();
++
++    const QPoint start(pad->width() / 4, pad->height() / 2);
++    const QPoint end(pad->width() * 3 / 4, pad->height() / 2);
++    const ConfigKey hold("[RX3BeatFx]", "xpad_hold");
++    const ConfigKey position("[RX3BeatFx]", "xpad_position");
++    const ConfigKey slotEnabled(slot->getGroup(), "enabled");
++    QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier, start);
++    EXPECT_EQ(1, ControlObject::get(hold));
++    const double initialDecay = decay->getValue();
++    QMouseEvent move(QEvent::MouseMove, end, pad->mapToGlobal(end),
++            Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
++    QCoreApplication::sendEvent(pad, &move);
++    EXPECT_GT(decay->getValue(), initialDecay);
++    QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, end);
++    EXPECT_EQ(0, ControlObject::get(hold));
++    EXPECT_EQ(1, enabled());
++    EXPECT_EQ(1, ControlObject::get(slotEnabled));
++
++    ControlObject::set(hold, 1);
++    ControlObject::set(position, 0.4);
++    ControlObject::set(hold, 0);
++    EXPECT_DOUBLE_EQ(0.4, decay->getValue());
++    EXPECT_EQ(1, enabled());
++    EXPECT_EQ(1, ControlObject::get(slotEnabled));
++
++    ControlObject::set(hold, 1);
++    panel.setActive(false);
++    ControlObject::set(hold, 0);
++    EXPECT_EQ(0, enabled());
++    EXPECT_EQ(0, ControlObject::get(slotEnabled));
++}
++
+ TEST_F(Rx3BeatFxTest, ReverbBankOffAndXPadReleaseMatchItsNaturalDecay) {
+     QWidget parent;
+     WRx3BeatFx panel(config(), effects.get(), &parent);
+diff --git a/src/widget/wrx3beatfx.h b/src/widget/wrx3beatfx.h
+--- a/src/widget/wrx3beatfx.h
++++ b/src/widget/wrx3beatfx.h
+@@ -286,10 +286,14 @@
+         connect(m_pad, &QSlider::valueChanged, this, [this](int value) { changeParameter(value); });
+         connect(m_pad, &QSlider::sliderPressed, this, [this] {
+             if (!m_slot || !m_slot->isLoaded()) return;
+-            m_touching = true;
++            const ConfigKey unitEnabled(unitGroup(), "enabled");
++            const bool reverbAlreadyOn = m_slot->id() == QStringLiteral("org.mixxx.effects.reverb") &&
++                    ControlObject::get(unitEnabled) > 0 &&
++                    ControlObject::get(ConfigKey(m_slot->getGroup(), "enabled")) > 0;
++            m_padActivation = reverbAlreadyOn ? PadActivation::KeepEnabled : PadActivation::Momentary;
+             if(ControlObject::exists(ConfigKey("[RX3BeatFx]","xpad_hold"))) ControlObject::set(ConfigKey("[RX3BeatFx]","xpad_hold"),1);
+             rx3SetBeatFxEnabled(m_slot, true);
+-            ControlObject::set(ConfigKey(unitGroup(), "enabled"), 1);
++            ControlObject::set(unitEnabled, 1);
+         });
+         connect(m_pad, &QSlider::sliderReleased, this, [this] { releasePad(); });
+         if (m_effects) {
+@@ -483,6 +487,8 @@
+   private:
+     inline static const ConfigKey kRingOutKey{"[RX3BeatFx]", "ring_out"};
+ 
++    enum class PadActivation { Idle, Momentary, KeepEnabled };
++
+     void ensureControl(const QString& key, double initial, std::function<void(double)> callback) {
+         const ConfigKey configKey("[RX3BeatFx]", key);
+         if (!ControlObject::exists(configKey)) m_controls.push_back(std::make_unique<ControlObject>(configKey, true, false, false, initial));
+@@ -502,10 +508,13 @@
+         return label;
+     }
+     void releasePad() {
+-        if (!m_touching) return;
+-        m_touching = false;
++        const auto activation = m_padActivation;
++        if (activation == PadActivation::Idle) return;
++        m_padActivation = PadActivation::Idle;
+         if(ControlObject::exists(ConfigKey("[RX3BeatFx]","xpad_hold"))) ControlObject::set(ConfigKey("[RX3BeatFx]","xpad_hold"),0);
+-        ControlObject::set(ConfigKey(unitGroup(), "enabled"), 0);
++        if (activation == PadActivation::Momentary) {
++            ControlObject::set(ConfigKey(unitGroup(), "enabled"), 0);
++        }
+     }
+     void chooseEffect(int index) {
+         if (m_effectMenu) m_effectMenu->close();
+@@ -747,5 +756,5 @@
+     WRx3XPad* m_pad;
+     QPointer<QMenu> m_effectMenu;
+     QString m_padValueText;
+-    bool m_touching = false;
++    PadActivation m_padActivation = PadActivation::Idle;
+ };

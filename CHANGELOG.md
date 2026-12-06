@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep REVERB active when adjusting its decay on X-PAD while Beat FX is already on.
+
 - Use black backgrounds and high-contrast text in the Beat FX selector and Bank menus.
 
 - Tune Beat FX ECHO to the FLXXX3 feedback of -3 dB per repeat and 1.5× repeat output, using the existing RX3 ring-out.
