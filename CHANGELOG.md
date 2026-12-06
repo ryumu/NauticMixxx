@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tune Beat FX FLANGER to the FLXXX3 sweep width of 6.39 ms and feedback of 25%.
+
 - Add FILTER SWEEP to Beat FX and Bank. Its low-pass cutoff sweeps up and down over one X-PAD interval.
 
 - Add TRANS to Beat FX and Bank. X-PAD sets the interval between rhythmic cuts, and LEVEL/DEPTH controls how fully the sound is cut.

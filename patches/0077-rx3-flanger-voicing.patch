@@ -1,0 +1,38 @@
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -2150,8 +2150,16 @@
+     auto* readout = new WLabel(&parent);
+     readout->setObjectName("RX3BeatFxBeat");
+     WRx3BeatFx panel(config(), effects.get(), &parent);
+-    panel.selectEffect(effects->getBackendManager()->getManifestFromUniqueId(
+-            "org.mixxx.effects.flanger"), false);
++    ASSERT_NO_FATAL_FAILURE(choose(panel, 0, FlangerEffect::getId()));
++    ASSERT_NO_FATAL_FAILURE(choose(panel, 1, EchoEffect::getId()));
++    ASSERT_EQ(EchoEffect::getId(), slot->id());
++    QTest::mouseClick(bank(panel, 0), Qt::LeftButton);
++    ASSERT_EQ(FlangerEffect::getId(), slot->id());
++    ASSERT_EQ(1, enabled());
++    EXPECT_DOUBLE_EQ(4, rx3FxParameter(slot, "speed")->getValue());
++    EXPECT_DOUBLE_EQ(6.39, rx3FxParameter(slot, "width")->getValue());
++    EXPECT_DOUBLE_EQ(2.7, rx3FxParameter(slot, "manual")->getValue());
++    EXPECT_DOUBLE_EQ(0.25, rx3FxParameter(slot, "regen")->getValue());
+     for (int sampleRate : {44100, 48000, 96000}) {
+         for (double beats : {1.0 / 16, 1.0 / 8, 0.75, 4.0, 8.0, 16.0}) {
+             auto* pad = static_cast<WRx3XPad*>(panel.findChild<QSlider*>("RX3XPadSlider"));
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -88,9 +88,10 @@
+         rx3SetFxParameter(slot, "damping", 0.45);
+     } else if (manifest->id().endsWith(".flanger")) {
+         rx3SetFxParameter(slot, "speed", 4);
+-        rx3SetFxParameter(slot, "width", 2.5);
++        // Match the FLXXX3 flanger's default sweep width and feedback.
++        rx3SetFxParameter(slot, "width", 6.39);
+         rx3SetFxParameter(slot, "manual", 2.7);
+-        rx3SetFxParameter(slot, "regen", 0.45);
++        rx3SetFxParameter(slot, "regen", 0.25);
+         rx3SetFxParameter(slot, "rx3_exact_time", 1);
+     } else if (manifest->id().endsWith(".phaser")) {
+         rx3SetFxParameter(slot, "lfo_period", 4);
