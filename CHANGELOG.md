@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add SLIP ROLL to the Beat FX selector and Bank. X-PAD selects the capture length, and LEVEL/DEPTH sets how much loop audio is layered over the live signal.
+
 - Add LOW CUT ECHO and ROLL to Beat FX, including Bank registration and exact X-PAD beat lengths. LOW CUT ECHO filters the repeats and feedback and rings out after release. ROLL captures and repeats the selected interval while the effect is held.
 
 - Let ECHO repeats and REVERB decay continue after Beat FX OFF and X-PAD release. Stop sending new audio to the effect at release, preserve the dry signal, and keep the existing Bank and controller activation states.

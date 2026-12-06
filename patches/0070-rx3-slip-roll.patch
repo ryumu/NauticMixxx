@@ -1,0 +1,215 @@
+diff --git a/src/effects/backends/builtin/builtinbackend.cpp b/src/effects/backends/builtin/builtinbackend.cpp
+--- a/src/effects/backends/builtin/builtinbackend.cpp
++++ b/src/effects/backends/builtin/builtinbackend.cpp
+@@ -66,6 +66,7 @@
+     registerEffect<DistortionEffect>();
+     registerEffect<GlitchEffect>();
+     registerEffect<RollEffect>();
++    registerEffect<SlipRollEffect>();
+     registerEffect<CompressorEffect>();
+ }
+ 
+diff --git a/src/effects/backends/builtin/rolleffect.cpp b/src/effects/backends/builtin/rolleffect.cpp
+--- a/src/effects/backends/builtin/rolleffect.cpp
++++ b/src/effects/backends/builtin/rolleffect.cpp
+@@ -37,6 +37,20 @@
+     beats->setValueScaler(EffectManifestParameter::ValueScaler::Linear);
+     beats->setUnitsHint(EffectManifestParameter::UnitsHint::Beats);
+     beats->setRange(1.0 / 16, 0.5, 4);
++    return manifest;
++}
++
++QString SlipRollEffect::getId() {
++    return QStringLiteral("org.mixxx.effects.sliproll");
++}
++
++EffectManifestPointer SlipRollEffect::getManifest() {
++    auto manifest = RollEffect::getManifest();
++    manifest->setId(getId());
++    manifest->setName(QObject::tr("Slip Roll"));
++    manifest->setShortName(QObject::tr("Slip Roll"));
++    manifest->setDescription(QObject::tr(
++            "Layers a captured loop over the live sound while the effect is on."));
+     return manifest;
+ }
+ 
+@@ -85,17 +99,21 @@
+ 
+     const auto transitionFrames = std::max<SINT>(1,
+             std::min(static_cast<SINT>(sampleRate * 0.0015), pState->periodFrames / 4));
++    const bool overlay = m_outputMode == OutputMode::Overlay;
+     for (SINT frame = 0; frame < frames; ++frame) {
+         const SINT offset = pState->position * channels;
+         const auto weight = static_cast<CSAMPLE_GAIN>(pState->transitionLeft) / transitionFrames;
+         for (int channel = 0; channel < channels; ++channel) {
+             const auto sample = frame * channels + channel;
+             if (!pState->repeating) pState->capture[offset + channel] = pInput[sample];
+-            const auto rolled = pState->capture[offset + channel] * (1 - weight) +
++            const auto target = overlay && !pState->repeating
++                    ? 0.0f
++                    : pState->capture[offset + channel];
++            const auto rolled = target * (1 - weight) +
+                     pState->transitionFrom[channel] * weight;
+-            // Return the difference from the live input so the effect reaches
+-            // full replacement in either of the chain's mix modes.
+-            pOutput[sample] = rolled - pInput[sample];
++            // The chain adds the dry path. Roll emits a delta to replace the
++            // live audio; Slip Roll emits just the loop, at the unit mix level.
++            pOutput[sample] = overlay ? rolled : rolled - pInput[sample];
+             pState->previousOutput[channel] = rolled;
+         }
+         if (pState->transitionLeft > 0) --pState->transitionLeft;
+diff --git a/src/effects/backends/builtin/rolleffect.h b/src/effects/backends/builtin/rolleffect.h
+--- a/src/effects/backends/builtin/rolleffect.h
++++ b/src/effects/backends/builtin/rolleffect.h
+@@ -21,8 +21,9 @@
+     std::array<CSAMPLE, kChannels> transitionFrom{};
+ };
+ 
+-class RollEffect final : public EffectProcessorImpl<RollGroupState> {
++class RollEffect : public EffectProcessorImpl<RollGroupState> {
+   public:
++    RollEffect() = default;
+     static QString getId();
+     static EffectManifestPointer getManifest();
+     void loadEngineEffectParameters(
+@@ -35,6 +36,22 @@
+             EffectEnableState enableState,
+             const GroupFeatureState& groupFeatures) override;
+ 
++  protected:
++    enum class OutputMode { Replace, Overlay };
++    explicit RollEffect(OutputMode mode)
++            : m_outputMode(mode) {
++    }
++
+   private:
++    const OutputMode m_outputMode = OutputMode::Replace;
+     EngineEffectParameterPointer m_pBeats;
+ };
++
++class SlipRollEffect final : public RollEffect {
++  public:
++    SlipRollEffect()
++            : RollEffect(OutputMode::Overlay) {
++    }
++    static QString getId();
++    static EffectManifestPointer getManifest();
++};
+diff --git a/src/test/rx3beatfx_test.cpp b/src/test/rx3beatfx_test.cpp
+--- a/src/test/rx3beatfx_test.cpp
++++ b/src/test/rx3beatfx_test.cpp
+@@ -815,7 +815,7 @@
+         QCoreApplication::processEvents();
+         auto* menu = panel.findChild<QMenu*>("RX3BankEffectMenu");
+         ASSERT_TRUE(menu); ASSERT_TRUE(menu->isVisible());
+-        EXPECT_EQ(10, menu->actions().size());
++        EXPECT_EQ(11, menu->actions().size());
+         for (auto* action : menu->actions()) {
+             const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(action->data().toString());
+             ASSERT_TRUE(manifest);
+@@ -853,8 +853,8 @@
+     SkinContext context(config(), QString()); QDomDocument node;
+     ASSERT_TRUE(node.setContent(QStringLiteral("<EffectSelector><EffectUnit>1</EffectUnit><Effect>1</Effect></EffectSelector>")));
+     rx3.setup(node.documentElement(), context); generic.setup(node.documentElement(), context);
+-    EXPECT_EQ(11, rx3.count()); // Ten processors plus the no-effect item.
+-    for (const auto& id : {LowCutEchoEffect::getId(), RollEffect::getId()}) {
++    EXPECT_EQ(12, rx3.count()); // Eleven processors plus the no-effect item.
++    for (const auto& id : {LowCutEchoEffect::getId(), RollEffect::getId(), SlipRollEffect::getId()}) {
+         const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(id);
+         ASSERT_TRUE(manifest);
+         EXPECT_GT(rx3.findData(manifest->uniqueId()), 0);
+@@ -1492,6 +1492,67 @@
+         const auto dry = renderBeatFx(512, [](int) { return -0.3f; });
+         EXPECT_GT(dry.front(), 0.39f);
+         EXPECT_FLOAT_EQ(-0.3f, dry.back());
++    }
++}
++
++TEST_F(Rx3BeatFxTest, SlipRollBankAndXPadLayerTheSelectedCaptureOverLiveAudio) {
++    QWidget parent;
++    WRx3BeatFx panel(config(), effects.get(), &parent);
++    choose(panel, 2, SlipRollEffect::getId());
++    const auto manifest = effects->getBackendManager()->getManifestFromUniqueId(SlipRollEffect::getId());
++    ASSERT_TRUE(manifest);
++    ASSERT_EQ(manifest->uniqueId(), panel.bankId(2));
++    EXPECT_EQ(manifest->uniqueId(), config()->getValueString(ConfigKey("[RX3BeatFxBank]", "slot3")));
++    QTest::mouseClick(bank(panel, 2), Qt::LeftButton);
++    ASSERT_EQ(1, enabled());
++    ASSERT_EQ(SlipRollEffect::getId(), slot->id());
++    ASSERT_EQ(QStringLiteral("beats"), panel.parameterId());
++    ControlObject::set(ConfigKey(WRx3BeatFx::unitGroup(), "group_[MasterOutput]_enable"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_mode"), 1);
++    ControlObject::set(ConfigKey("[RX3BeatFx]", "bpm_manual"), 120);
++    panel.setActive(false);
++
++    auto* pad = panel.findChild<QSlider*>("RX3XPadSlider");
++    ASSERT_TRUE(pad);
++    const QPoint quarterBeat(pad->width() * 5 / 16, pad->height() / 2);
++    const QPoint threeQuarterBeat(pad->width() * 9 / 16, pad->height() / 2);
++    const auto chain = effects->getEffectChain(WRx3BeatFx::unitGroup());
++    for (const auto& [mode, amount] :
++            {std::pair{EffectChainMixMode::DrySlashWet, 1.0},
++                    std::pair{EffectChainMixMode::DryPlusWet, 0.5}}) {
++        chain->setMixMode(mode);
++        panel.setAmount(amount);
++        QTest::mousePress(pad, Qt::LeftButton, Qt::NoModifier, quarterBeat);
++        ASSERT_EQ(1, enabled());
++        ASSERT_DOUBLE_EQ(0.25, rx3FxParameter(slot, "beats")->getValue());
++        const auto captureAndCheck = [&](int period, CSAMPLE level) {
++            const auto input = [period, level](int frame) {
++                return frame < period
++                        ? level + static_cast<CSAMPLE>(frame % 73) * 0.001f
++                        : -0.12f + static_cast<CSAMPLE>(frame % 257) * 0.0004f;
++            };
++            const auto audio = renderBeatFx(3 * period, input);
++            constexpr int probe = 128;
++            EXPECT_NEAR(audio[2 * probe], input(probe), 0.0001);
++            for (const int frame : {period + probe, 2 * period + probe}) {
++                EXPECT_NEAR(audio[2 * frame], input(frame) + amount * input(probe), 0.0001);
++            }
++        };
++        captureAndCheck(6000, 0.2f);
++
++        QMouseEvent move(QEvent::MouseMove, QPointF(threeQuarterBeat),
++                pad->mapToGlobal(threeQuarterBeat), Qt::NoButton,
++                Qt::LeftButton, Qt::NoModifier);
++        QCoreApplication::sendEvent(pad, &move);
++        ASSERT_EQ(1, enabled());
++        ASSERT_DOUBLE_EQ(0.75, rx3FxParameter(slot, "beats")->getValue());
++        captureAndCheck(18000, 0.35f);
++        QTest::mouseRelease(pad, Qt::LeftButton, Qt::NoModifier, threeQuarterBeat);
++        ASSERT_EQ(0, enabled());
++        EXPECT_EQ(manifest->uniqueId(), panel.bankId(2));
++        const auto dry = renderBeatFx(512, [](int) { return -0.25f; });
++        EXPECT_GT(dry.front(), -0.1f);
++        EXPECT_FLOAT_EQ(-0.25f, dry.back());
+     }
+ }
+ 
+diff --git a/src/widget/rx3beatfxeffects.h b/src/widget/rx3beatfxeffects.h
+--- a/src/widget/rx3beatfxeffects.h
++++ b/src/widget/rx3beatfxeffects.h
+@@ -13,7 +13,7 @@
+     if (!manifest) return false;
+     static const QStringList ids{
+             "org.mixxx.effects.echo", "org.mixxx.effects.reverb",
+-            "org.mixxx.effects.lowcutecho", "org.mixxx.effects.roll",
++            "org.mixxx.effects.lowcutecho", "org.mixxx.effects.roll", "org.mixxx.effects.sliproll",
+             "org.mixxx.effects.flanger", "org.mixxx.effects.phaser",
+             "org.mixxx.effects.filter", "org.mixxx.effects.pitchshift",
+             "org.mixxx.effects.tremolo", "org.mixxx.effects.glitch"};
+diff --git a/src/widget/wrx3beatfx.h b/src/widget/wrx3beatfx.h
+--- a/src/widget/wrx3beatfx.h
++++ b/src/widget/wrx3beatfx.h
+@@ -635,7 +635,9 @@
+                 double value = parameter ? parameter->getValue() : 0;
+                 const auto units = manifest->unitsHint();
+                 const bool echo = rx3::isEchoEffect(m_slot->id());
+-                const bool hasCaptureBuffer = echo || m_slot->id() == QStringLiteral("org.mixxx.effects.roll");
++                const bool hasCaptureBuffer = echo ||
++                        m_slot->id() == QStringLiteral("org.mixxx.effects.roll") ||
++                        m_slot->id() == QStringLiteral("org.mixxx.effects.sliproll");
+                 const bool flanger = m_slot->id().endsWith(".flanger") && manifest->id() == "speed";
+                 QList<WRx3XPad::Cell> cells;
+                 auto layout = WRx3XPad::Layout::Continuous;
